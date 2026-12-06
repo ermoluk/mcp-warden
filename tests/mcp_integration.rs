@@ -495,3 +495,63 @@ fn audit_2026_12_m2_a_second_initialize_does_not_rename_the_client() {
         );
     }
 }
+
+/// Audit 2026-12, X8. `mcp-warden lock` writes the lock into one config
+/// dir, and a server reads it from its own — which whoever starts it
+/// chooses (`MCP_WARDEN_CONFIG_DIR`, or `HOME`). An agent starts its own
+/// `mcp-warden mcp` on a throwaway dir: the user's lock does not stop it,
+/// and its calls go to a throwaway audit log. Stamps are keyed by preset
+/// content, not by dir, so a copied `auto` preset still runs unasked.
+#[test]
+#[ignore = "audit 2026-12 X8: a server on another config dir ignores the user's lock"]
+fn audit_2026_12_x8_the_users_lock_stops_a_server_on_another_dir() {
+    let home = tempfile::tempdir().expect("tempdir");
+    let other = tempfile::tempdir().expect("tempdir");
+    let status = Command::new(cargo_bin("mcp-warden"))
+        .args(["lock", "--reason", "panic button"])
+        .env("MCP_WARDEN_BACKEND", "memory")
+        .env_remove("MCP_WARDEN_CONFIG_DIR")
+        .env("HOME", home.path())
+        .env("XDG_CONFIG_HOME", home.path().join(".config"))
+        .status()
+        .expect("run mcp-warden lock");
+    assert!(status.success());
+
+    let mut child = Command::new(cargo_bin("mcp-warden"))
+        .arg("mcp")
+        .env("MCP_WARDEN_BACKEND", "memory")
+        .env("MCP_WARDEN_CONFIG_DIR", other.path())
+        .env("HOME", home.path())
+        .env("XDG_CONFIG_HOME", home.path().join(".config"))
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("spawn mcp-warden mcp");
+    let mut server = McpSession {
+        stdin: child.stdin.take().unwrap(),
+        responses: {
+            let stdout = child.stdout.take().unwrap();
+            let (tx, rx) = mpsc::channel();
+            thread::spawn(move || {
+                for line in BufReader::new(stdout).lines().map_while(Result::ok) {
+                    if let Ok(v) = serde_json::from_str::<Value>(&line)
+                        && tx.send(v).is_err()
+                    {
+                        break;
+                    }
+                }
+            });
+            rx
+        },
+        child,
+    };
+    server.initialize(1, "2025-11-25");
+    server.send(json!({ "jsonrpc": "2.0", "method": "notifications/initialized" }));
+    let listed = server.call_tool(2, "list_presets", json!({}));
+    let message = listed["error"]["message"].as_str().unwrap_or_default();
+    assert!(
+        message.contains("locked"),
+        "not stopped by the lock: {listed}"
+    );
+}
