@@ -20,7 +20,9 @@ use std::time::{Duration, Instant};
 /// screen + raw mode) so it never collides with the MCP JSON-RPC channel
 /// on stdout. Only usable when `mcp-warden mcp` runs in a terminal you can
 /// see: an MCP client captures stderr, so it is a fallback only when stderr
-/// is a terminal (see `cli::mcp::plan_transports`).
+/// is a terminal (see `cli::mcp::plan_transports`). It answers to whoever
+/// holds the terminal, the agent included, so it is chosen only where there
+/// is no native dialog and never asks a confirmation (a stamp, `unlock`).
 pub struct TuiApproval {
     default_timeout: Duration,
 }

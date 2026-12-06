@@ -47,7 +47,7 @@ pub fn lock(
 }
 
 /// `mcp-warden unlock` as the CLI runs it: ask through the configured
-/// approval transports, then remove the lock file.
+/// approval transports (never the TUI), then remove the lock file.
 pub async fn unlock_cmd(
     config_dir: &Path,
     kc: Arc<dyn KeychainStore>,
@@ -58,7 +58,12 @@ pub async fn unlock_cmd(
         Ok(raw) => toml::from_str(&raw).map_err(|e| WardenError::Config(e.to_string()))?,
         Err(_) => Config::default(),
     };
-    let transports = crate::cli::mcp::build_approval(&cfg, kc.as_ref(), config_dir)?;
+    let transports = crate::cli::mcp::build_confirmation_approval(&cfg, kc.as_ref(), config_dir)
+        .inspect_err(|_| {
+            if lock::is_present(&config_dir.join(lock::LOCK_FILE)) {
+                eprintln!("Still locked.");
+            }
+        })?;
     std::fs::create_dir_all(config_dir).map_err(WardenError::Io)?;
     let audit = Arc::new(LocalSqlite::open(audit_db)?);
     // No lock state on this executor: unlocking must not be refused by the
@@ -67,8 +72,13 @@ pub async fn unlock_cmd(
     unlock(config_dir, &exec).await
 }
 
-/// Ask a human (never the agent: it cannot answer the dialog or Telegram),
-/// then remove the lock file. Denied, timed out or failed: stay locked.
+/// Ask through `exec`'s transports, then remove the lock file. Denied,
+/// timed out or failed: stay locked. `unlock_cmd` never asks in the
+/// terminal: whatever holds it answers, and an agent can hand mcp-warden
+/// one (`script -q /dev/null …`) and type `y`. What is left is as safe as
+/// the prompt the user set up: a local dialog can be clicked by an agent
+/// that drives the screen, and the Linux notification goes to the session
+/// bus the caller names (threat model, R1).
 pub async fn unlock(config_dir: &Path, exec: &ActionExecutor) -> Result<()> {
     let path = config_dir.join(lock::LOCK_FILE);
     let Some(info) = lock::read(&path) else {

@@ -233,12 +233,44 @@ enum Kind {
     Tui,
 }
 
+/// What a prompt is for, which decides whether the TUI may ask it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Asking {
+    /// A tool call or a `doctor` probe: asked again on every call.
+    Call,
+    /// A confirmation that lasts or lifts a protection — a stamp (`preset
+    /// confirm`, an `auto` set from the CLI, the first `run` of a wrapped
+    /// server) or `unlock`. Never asked in the terminal.
+    Confirmation,
+}
+
 /// Construct the active approval transport + optional fallback. See
 /// `plan_transports` for how they are chosen.
 pub(crate) fn build_approval(
     cfg: &Config,
     kc: &dyn KeychainStore,
     config_dir: &Path,
+) -> Result<ApprovalTransports> {
+    build_transports(cfg, kc, config_dir, Asking::Call)
+}
+
+/// The approval transports for a confirmation that lasts or lifts a
+/// protection: like `build_approval`, but the TUI never asks
+/// (`confirmation_plan`). With the TUI as the only prompt left this fails,
+/// so nothing is confirmed and a lock stays.
+pub(crate) fn build_confirmation_approval(
+    cfg: &Config,
+    kc: &dyn KeychainStore,
+    config_dir: &Path,
+) -> Result<ApprovalTransports> {
+    build_transports(cfg, kc, config_dir, Asking::Confirmation)
+}
+
+fn build_transports(
+    cfg: &Config,
+    kc: &dyn KeychainStore,
+    config_dir: &Path,
+    asking: Asking,
 ) -> Result<ApprovalTransports> {
     let env_choice = std::env::var("MCP_WARDEN_APPROVAL_TRANSPORT").ok();
     let env_choice = env_choice.as_deref().map(str::trim).map(str::to_lowercase);
@@ -261,12 +293,20 @@ pub(crate) fn build_approval(
         }
     }
     let telegram = cfg.approval.as_ref().and_then(|a| a.telegram.as_ref());
-    let (primary, fallback) = plan_transports(
+    let has_native_dialog = cfg!(any(target_os = "macos", windows));
+    if telegram.is_none() && has_native_dialog && env_choice.as_deref() == Some("tui") {
+        eprintln!("{TUI_IGNORED}");
+    }
+    let plan = plan_transports(
         env_choice.as_deref(),
         telegram.map(|t| t.desktop_fallback),
-        cfg!(any(target_os = "macos", windows)),
+        has_native_dialog,
         std::io::stderr().is_terminal(),
     )?;
+    let (primary, fallback) = match asking {
+        Asking::Call => plan,
+        Asking::Confirmation => confirmation_plan(plan)?,
+    };
     let bot = telegram
         .map(|tg| telegram_bot(tg, kc, config_dir))
         .transpose()?;
@@ -303,16 +343,23 @@ pub(crate) fn build_approval(
 ///    (`MCP_WARDEN_APPROVAL_TRANSPORT`) comes from the MCP client's config,
 ///    which the agent may be able to edit, so it may only say `telegram`
 ///    here; anything else refuses to start.
-/// 2. Without Telegram, the env override (`desktop` / `tui`), else the
-///    native desktop prompt.
+/// 2. Without Telegram, the env override (`desktop`, or `tui` where there
+///    is no native dialog), else the native desktop prompt.
 ///
 /// A fallback is asked only when the primary times out, so it must be a
 /// prompt the user can actually see. Where there is a native dialog (macOS,
 /// Windows) that is the dialog. Elsewhere it is the TUI, and only when
 /// stderr is a terminal: an MCP client captures the server's stderr, so a
 /// TUI drawn there is invisible (and on macOS it cannot read keys at all
-/// while stdin is the JSON-RPC pipe). An explicit `tui` choice is honoured
-/// as is.
+/// while stdin is the JSON-RPC pipe).
+///
+/// An explicit `tui` choice is honoured only where there is no native
+/// dialog (Linux). Whoever starts the process chooses its environment (T11),
+/// and a terminal prompt answers to whoever holds the terminal: an agent
+/// gives mcp-warden one (`script -q /dev/null …`) and types `y`. Where a
+/// native dialog exists, `tui` is ignored and the dialog asks
+/// (`build_transports` says so on stderr). Confirmations never ask in the
+/// terminal on any platform (`confirmation_plan`).
 fn plan_transports(
     env_choice: Option<&str>,
     telegram: Option<bool>,
@@ -341,12 +388,35 @@ fn plan_transports(
         ));
     }
     Ok(match env_choice {
-        Some("tui") => (Kind::Tui, None),
+        Some("tui") if !has_native_dialog => (Kind::Tui, None),
         _ => (
             Kind::Desktop,
             (!has_native_dialog).then(local_fallback).flatten(),
         ),
     })
+}
+
+/// Printed when `MCP_WARDEN_APPROVAL_TRANSPORT=tui` is ignored because a
+/// native dialog exists.
+const TUI_IGNORED: &str = "warning: MCP_WARDEN_APPROVAL_TRANSPORT=tui ignored: this system has a \
+                           native approval dialog, and a terminal prompt can be answered by \
+                           whatever holds the terminal";
+
+/// The plan for a confirmation that lasts or lifts a protection (a stamp,
+/// `unlock`): the TUI never asks it. A TUI fallback is dropped — the
+/// primary's timeout then stands — and a TUI primary is refused, so the
+/// confirmation fails closed: nothing is stamped, a lock stays.
+fn confirmation_plan((primary, fallback): (Kind, Option<Kind>)) -> Result<(Kind, Option<Kind>)> {
+    if primary == Kind::Tui {
+        return Err(WardenError::Validation(
+            "a terminal prompt can be answered by whatever holds the terminal — the agent \
+             included — so it never confirms a preset, a wrapped server or an unlock; unset \
+             MCP_WARDEN_APPROVAL_TRANSPORT to use the desktop prompt, or configure \
+             [approval.telegram]"
+                .into(),
+        ));
+    }
+    Ok((primary, fallback.filter(|k| *k != Kind::Tui)))
 }
 
 /// The bot for `[approval.telegram]`, with its token from the keychain.
@@ -486,13 +556,61 @@ mod tests {
         assert_eq!(plan(None, None, LINUX, PIPE), (Kind::Desktop, None));
     }
 
+    /// Without a native dialog (Linux) an explicit `tui` is honoured for
+    /// calls; with one (macOS, Windows) the dialog asks instead.
     #[test]
-    fn explicit_tui_is_honoured_without_telegram() {
-        for (native_dialog, stderr_is_tty) in [(MAC, PIPE), (LINUX, PIPE), (LINUX, TTY)] {
+    fn explicit_tui_is_honoured_only_without_a_native_dialog() {
+        for stderr_is_tty in [PIPE, TTY] {
             assert_eq!(
-                plan(Some("tui"), None, native_dialog, stderr_is_tty),
+                plan(Some("tui"), None, LINUX, stderr_is_tty),
                 (Kind::Tui, None)
             );
+            assert_eq!(
+                plan(Some("tui"), None, MAC, stderr_is_tty),
+                (Kind::Desktop, None)
+            );
+        }
+    }
+
+    /// Audit 2026-12, X2. A confirmation that lasts or lifts a protection
+    /// (a stamp, `unlock`) never asks in the terminal, on any platform and
+    /// whatever the environment says: a TUI primary is refused (nothing is
+    /// confirmed, a lock stays), a TUI fallback is dropped.
+    #[test]
+    fn a_confirmation_never_asks_in_the_terminal() {
+        let err = confirmation_plan(plan(Some("tui"), None, LINUX, TTY))
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("whatever holds the terminal"), "{err}");
+        assert!(err.contains("[approval.telegram]"), "{err}");
+        assert_eq!(
+            confirmation_plan(plan(None, None, LINUX, TTY)).unwrap(),
+            (Kind::Desktop, None)
+        );
+        assert_eq!(
+            confirmation_plan(plan(None, Some(true), LINUX, TTY)).unwrap(),
+            (Kind::Telegram, None)
+        );
+        for env in [
+            None,
+            Some("tui"),
+            Some("desktop"),
+            Some("telegram"),
+            Some("x"),
+        ] {
+            for telegram in [None, Some(false), Some(true)] {
+                for native in [MAC, LINUX] {
+                    for tty in [PIPE, TTY] {
+                        let Ok(chosen) = plan_transports(env, telegram, native, tty) else {
+                            continue;
+                        };
+                        if let Ok((primary, fallback)) = confirmation_plan(chosen) {
+                            assert_ne!(primary, Kind::Tui);
+                            assert_ne!(fallback, Some(Kind::Tui));
+                        }
+                    }
+                }
+            }
         }
     }
 
@@ -503,7 +621,6 @@ mod tests {
     /// alone must not turn a confirmation into a prompt the agent can answer
     /// — on macOS that replaced the native dialog outright.
     #[test]
-    #[ignore = "audit 2026-12 X2: MCP_WARDEN_APPROVAL_TRANSPORT=tui hands confirmations to the caller's terminal"]
     fn audit_2026_12_x2_the_environment_cannot_pick_a_prompt_the_agent_can_answer() {
         for (native_dialog, stderr_is_tty) in [(MAC, PIPE), (MAC, TTY)] {
             assert_ne!(

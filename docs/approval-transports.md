@@ -7,7 +7,7 @@ asks a human before running the action. *How* it asks is the job of an
 | Transport  | How it asks                                                                 | Good for                                   |
 |------------|-----------------------------------------------------------------------------|--------------------------------------------|
 | `desktop`  | macOS and Windows: native dialog. Linux: notification with Approve / Deny actions | The default on desktops                    |
-| `tui`      | Full-screen prompt drawn on the terminal (stderr)                           | Running `mcp-warden mcp` by hand in a terminal |
+| `tui`      | Full-screen prompt drawn on the terminal (stderr)                           | Running `mcp-warden mcp` by hand in a terminal (Linux) |
 | `telegram` | Bot message with inline Approve / Deny buttons; `/lock` from the chat       | Approving from your phone; machines without a desktop; an out-of-band kill switch |
 
 Every decision — `approved`, `denied`, `timeout`, `windowed`, plus `refused`
@@ -25,9 +25,14 @@ Resolved once when `mcp-warden mcp` starts (config is load-once-and-freeze):
    the MCP client's config, which an agent may be able to edit, and Telegram
    is what you pick when the agent can drive your screen — a dialog it could
    click must not replace it.
-2. **`MCP_WARDEN_APPROVAL_TRANSPORT`** env var — `desktop` or `tui`.
-3. **Default** → the `desktop` prompt: the native dialog on macOS, a
-   notification on Linux.
+2. **`MCP_WARDEN_APPROVAL_TRANSPORT`** env var — `desktop`, or `tui` on
+   Linux. On macOS and Windows `tui` is ignored, with a warning on stderr,
+   and the native dialog asks: whoever starts mcp-warden chooses its
+   environment, and a terminal prompt answers to whoever holds the
+   terminal — an agent can hand mcp-warden one (`script -q /dev/null …`)
+   and type `y`.
+3. **Default** → the `desktop` prompt: the native dialog on macOS and
+   Windows, a notification on Linux.
 
 The fallback is asked only when the primary **times out** — nobody answered,
 or (for Telegram) polling kept failing until the deadline — so it has to be a
@@ -47,13 +52,26 @@ An MCP client (Claude Code, Cursor, …) captures the server's stderr and feeds
 JSON-RPC through its stdin, so a TUI prompt there can't be seen — and on
 macOS can't read keys at all. That is why the TUI is never a silent fallback
 under a client; choose it explicitly only when you run `mcp-warden mcp`
-yourself in a terminal.
+yourself in a terminal on Linux.
 
 If a transport returns an error outright (e.g. Telegram rejects
 `sendMessage`, or no desktop session is available for the dialog), the call
 is refused without asking the fallback and audited as `failed`; the agent is
 told the prompt could not be shown. Errors fail closed; they never become
 approvals.
+
+### Confirmations never ask in the terminal
+
+Some prompts come from the CLI and outlast the call: `preset confirm` (and
+the confirmation that follows when `preset add`, `preset add-query`, `preset
+grant` or `approval … auto --confirm-auto` leaves a preset `auto`), the
+first `run` of a wrapped server, and `unlock`. They create lasting trust or
+lift the kill switch, so on every platform they ask only through the
+desktop prompt or Telegram, never the TUI: the Linux terminal fallback is
+skipped (an unanswered prompt stays a timeout), and with
+`MCP_WARDEN_APPROVAL_TRANSPORT=tui` on Linux they refuse to ask at all —
+nothing is confirmed, and the lock stays. `doctor --deep --include-prompt`
+probes ask like tool calls.
 
 ## macOS dialog
 

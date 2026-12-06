@@ -5,7 +5,8 @@
 //!
 //! The CLI cannot tell a human from an agent at the keyboard — an agent
 //! with a shell can pass `--confirm-auto` too — so every confirmation is a
-//! prompt in the dialog / Telegram, like `mcp-warden unlock`.
+//! prompt in the dialog / notification / Telegram, like `mcp-warden unlock`,
+//! and never in the terminal, where an agent can type the answer.
 
 use crate::executor::ActionExecutor;
 use mcp_warden_core::audit::AuditOutcome;
@@ -17,14 +18,15 @@ use mcp_warden_core::stamp::{self, Confirmation};
 use std::path::Path;
 use std::sync::Arc;
 
-/// An executor that asks through the configured approval transport and
-/// records in the audit log, for confirmations made from the CLI.
+/// An executor that asks through the configured approval transport — never
+/// the TUI, which answers to whoever holds the terminal — and records in the
+/// audit log, for confirmations made from the CLI.
 pub fn executor(
     config_dir: &Path,
     cfg: &Config,
     store: Arc<dyn KeychainStore>,
 ) -> Result<ActionExecutor> {
-    let transports = crate::cli::mcp::build_approval(cfg, store.as_ref(), config_dir)?;
+    let transports = crate::cli::mcp::build_confirmation_approval(cfg, store.as_ref(), config_dir)?;
     std::fs::create_dir_all(config_dir).map_err(WardenError::Io)?;
     let audit = Arc::new(LocalSqlite::open(&config_dir.join("audit.db"))?);
     Ok(ActionExecutor::new(
