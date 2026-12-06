@@ -23,6 +23,7 @@ fn stdout_contains_only_json() {
         .arg("mcp")
         .env("MCP_WARDEN_BACKEND", "memory")
         .env("MCP_WARDEN_CONFIG_DIR", tmp.path())
+        .env("MCP_WARDEN_ACCOUNT_DIR", account_dir(tmp.path()))
         // Force verbose tracing — we want to prove that even with logs
         // enabled, none of them leak from stderr onto stdout.
         .env("RUST_LOG", "debug")
@@ -111,6 +112,13 @@ fn stdout_contains_only_json() {
     }
 }
 
+/// The account dir a test's commands use (the debug-only
+/// `MCP_WARDEN_ACCOUNT_DIR`): one per test, inside its config dir, so no
+/// test reads or writes the developer's real home.
+fn account_dir(config_dir: &Path) -> std::path::PathBuf {
+    config_dir.join("account")
+}
+
 /// A running `mcp-warden mcp` that has completed the MCP handshake.
 struct McpSession {
     child: Child,
@@ -134,6 +142,7 @@ impl McpSession {
             .arg("mcp")
             .env("MCP_WARDEN_BACKEND", "memory")
             .env("MCP_WARDEN_CONFIG_DIR", config_dir)
+            .env("MCP_WARDEN_ACCOUNT_DIR", account_dir(config_dir))
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
@@ -284,6 +293,7 @@ fn lock_refuses_every_call_and_latches() {
         .args(["lock", "--reason", "integration test"])
         .env("MCP_WARDEN_BACKEND", "memory")
         .env("MCP_WARDEN_CONFIG_DIR", tmp.path())
+        .env("MCP_WARDEN_ACCOUNT_DIR", account_dir(tmp.path()))
         .status()
         .expect("run mcp-warden lock");
     assert!(status.success());
@@ -560,31 +570,41 @@ fn audit_2026_12_m2_a_second_initialize_does_not_rename_the_client() {
     }
 }
 
-/// Audit 2026-12, X8. `mcp-warden lock` writes the lock into one config
-/// dir, and a server reads it from its own — which whoever starts it
-/// chooses (`MCP_WARDEN_CONFIG_DIR`, or `HOME`). An agent starts its own
-/// `mcp-warden mcp` on a throwaway dir: the user's lock does not stop it,
-/// and its calls go to a throwaway audit log. Stamps are keyed by preset
-/// content, not by dir, so a copied `auto` preset still runs unasked.
+/// Audit 2026-12, X8. `mcp-warden lock` wrote the lock into one config
+/// dir, and a server read it from its own — which whoever starts it
+/// chooses (`MCP_WARDEN_CONFIG_DIR`, or `HOME`). An agent started its own
+/// `mcp-warden mcp` on a throwaway dir: the user's lock did not stop it,
+/// and its calls went to a throwaway audit log. Now `lock` also writes the
+/// lock into the account's own dir, which comes from the OS account (here
+/// the debug-only `MCP_WARDEN_ACCOUNT_DIR`, which release builds ignore),
+/// and every server honours it.
 #[test]
-#[ignore = "audit 2026-12 X8: a server on another config dir ignores the user's lock"]
 fn audit_2026_12_x8_the_users_lock_stops_a_server_on_another_dir() {
     let home = tempfile::tempdir().expect("tempdir");
+    let account = tempfile::tempdir().expect("tempdir");
     let other = tempfile::tempdir().expect("tempdir");
-    let status = Command::new(cargo_bin("mcp-warden"))
-        .args(["lock", "--reason", "panic button"])
+    let mut lock = Command::new(cargo_bin("mcp-warden"));
+    lock.args(["lock", "--reason", "panic button"])
         .env("MCP_WARDEN_BACKEND", "memory")
-        .env_remove("MCP_WARDEN_CONFIG_DIR")
+        .env("MCP_WARDEN_ACCOUNT_DIR", account.path())
         .env("HOME", home.path())
-        .env("XDG_CONFIG_HOME", home.path().join(".config"))
-        .status()
-        .expect("run mcp-warden lock");
-    assert!(status.success());
+        .env("XDG_CONFIG_HOME", home.path().join(".config"));
+    if cfg!(windows) {
+        // The default config dir is a known folder there, which no
+        // environment variable moves into a temp dir.
+        lock.env("MCP_WARDEN_CONFIG_DIR", home.path().join("cfg"));
+    } else {
+        // The user's default config dir, inside the fake home.
+        lock.env_remove("MCP_WARDEN_CONFIG_DIR");
+    }
+    assert!(lock.status().expect("run mcp-warden lock").success());
+    assert!(account.path().join("lock").exists(), "the account's lock");
 
     let mut child = Command::new(cargo_bin("mcp-warden"))
         .arg("mcp")
         .env("MCP_WARDEN_BACKEND", "memory")
         .env("MCP_WARDEN_CONFIG_DIR", other.path())
+        .env("MCP_WARDEN_ACCOUNT_DIR", account.path())
         .env("HOME", home.path())
         .env("XDG_CONFIG_HOME", home.path().join(".config"))
         .stdin(Stdio::piped())

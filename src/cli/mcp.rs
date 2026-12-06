@@ -21,7 +21,7 @@ use std::sync::Arc;
 /// Run the MCP server over stdio.
 ///
 /// **stdout is the JSON-RPC channel**: every log call must go to stderr.
-pub async fn cmd(config_dir: &Path) -> Result<()> {
+pub async fn cmd(config_dir: &Path, account_dir: Option<&Path>) -> Result<()> {
     crate::logging::init_stderr();
 
     let config_path = config_dir.join("config.toml");
@@ -44,7 +44,7 @@ pub async fn cmd(config_dir: &Path) -> Result<()> {
     }
     let presets: Arc<dyn mcp_warden_core::presets::PresetSource> =
         Arc::new(FrozenSource::new(served));
-    let transports = build_approval(&cfg, keychain.as_ref(), config_dir)?;
+    let transports = build_approval(&cfg, keychain.as_ref(), config_dir, account_dir)?;
     // With Telegram configured, listen for `/lock` (and deliver button
     // presses) for as long as the server runs; servers take turns polling.
     if let Some(bot) = transports.telegram.clone() {
@@ -58,7 +58,9 @@ pub async fn cmd(config_dir: &Path) -> Result<()> {
 
     let executor = Arc::new(
         ActionExecutor::new(keychain, transports.primary, transports.fallback, audit)
-            .with_lock(config_dir.join(crate::executor::lock::LOCK_FILE))
+            // The account's lock too: whoever started this server chose its
+            // config dir, not where the user's `mcp-warden lock` goes (X8).
+            .with_lock(crate::executor::lock::paths(config_dir, account_dir))
             .with_state_dir(config_dir.to_path_buf()),
     );
     // `get_secret_for_env` may reveal the secrets of these presets and
@@ -247,8 +249,9 @@ pub(crate) fn build_approval(
     cfg: &Config,
     kc: &dyn KeychainStore,
     config_dir: &Path,
+    account_dir: Option<&Path>,
 ) -> Result<ApprovalTransports> {
-    build_transports(cfg, kc, config_dir, Asking::Call)
+    build_transports(cfg, kc, config_dir, account_dir, Asking::Call)
 }
 
 /// The approval transports for a confirmation that lasts or lifts a
@@ -259,14 +262,16 @@ pub(crate) fn build_confirmation_approval(
     cfg: &Config,
     kc: &dyn KeychainStore,
     config_dir: &Path,
+    account_dir: Option<&Path>,
 ) -> Result<ApprovalTransports> {
-    build_transports(cfg, kc, config_dir, Asking::Confirmation)
+    build_transports(cfg, kc, config_dir, account_dir, Asking::Confirmation)
 }
 
 fn build_transports(
     cfg: &Config,
     kc: &dyn KeychainStore,
     config_dir: &Path,
+    account_dir: Option<&Path>,
     asking: Asking,
 ) -> Result<ApprovalTransports> {
     let env_choice = std::env::var("MCP_WARDEN_APPROVAL_TRANSPORT").ok();
@@ -305,7 +310,7 @@ fn build_transports(
         Asking::Confirmation => confirmation_plan(plan)?,
     };
     let bot = telegram
-        .map(|tg| telegram_bot(tg, kc, config_dir))
+        .map(|tg| telegram_bot(tg, kc, config_dir, account_dir))
         .transpose()?;
     let build = |kind| -> Result<Arc<dyn ApprovalTransport>> {
         Ok(match kind {
@@ -417,10 +422,12 @@ fn confirmation_plan((primary, fallback): (Kind, Option<Kind>)) -> Result<(Kind,
 }
 
 /// The bot for `[approval.telegram]`, with its token from the keychain.
+/// Its `/lock` writes the same lock files as `mcp-warden lock`.
 pub(crate) fn telegram_bot(
     tg_cfg: &TelegramConfig,
     kc: &dyn KeychainStore,
     config_dir: &Path,
+    account_dir: Option<&Path>,
 ) -> Result<Arc<TelegramBot>> {
     let token = kc.get(&tg_cfg.bot_token_secret)?.ok_or_else(|| {
         WardenError::Validation(format!(
@@ -432,6 +439,7 @@ pub(crate) fn telegram_bot(
         token,
         tg_cfg.chat_id,
         config_dir,
+        account_dir,
     )))
 }
 

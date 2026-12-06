@@ -24,10 +24,12 @@ use std::path::{Path, PathBuf};
 pub async fn run(
     name: &str,
     config_dir: &Path,
+    account_dir: Option<&Path>,
     store: std::sync::Arc<dyn KeychainStore>,
     audit: &dyn AuditSink,
 ) -> Result<()> {
-    if lock::is_present(&config_dir.join(lock::LOCK_FILE)) {
+    // The account's lock too: the caller chose this config dir (X8).
+    if lock::any_present(&lock::paths(config_dir, account_dir)) {
         return Err(WardenError::Locked);
     }
     crate::fsutil::ensure_private_dir(config_dir).map_err(WardenError::Io)?;
@@ -60,7 +62,7 @@ pub async fn run(
     // The keys go only to the program a human confirmed: an edit to this
     // entry (another command, more variables, another `path`) or another
     // file behind the same command asks again first.
-    let exec = crate::cli::confirm::executor(config_dir, &cfg, store.clone())?;
+    let exec = crate::cli::confirm::executor(config_dir, account_dir, &cfg, store.clone())?;
     crate::cli::confirm::ensure_server_confirmed(&exec, server, &program)
         .await
         .map_err(|e| {
@@ -546,7 +548,7 @@ mod tests {
             .build()
             .unwrap();
         // Returns only if `run` refused or the exec failed.
-        let result = rt.block_on(run(&s.name, &cfg_dir, kc, &audit));
+        let result = rt.block_on(run(&s.name, &cfg_dir, None, kc, &audit));
         std::fs::write(dir.join("refused"), format!("{result:?}")).unwrap();
     }
 

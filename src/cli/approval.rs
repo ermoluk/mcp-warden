@@ -115,6 +115,7 @@ pub fn run(args: ApprovalArgs, config_path: &Path) -> Result<()> {
 /// end — the token works, the chat gets a prompt, a press comes back.
 pub async fn telegram_test(
     config_dir: &Path,
+    account_dir: Option<&Path>,
     kc: std::sync::Arc<dyn mcp_warden_core::keychain::KeychainStore>,
 ) -> Result<()> {
     let raw = fs::read_to_string(config_dir.join("config.toml")).unwrap_or_default();
@@ -128,7 +129,7 @@ pub async fn telegram_test(
                 "no [approval.telegram] in the config — see docs/approval-transports.md".into(),
             )
         })?;
-    let bot = crate::cli::mcp::telegram_bot(tg, kc.as_ref(), config_dir)?;
+    let bot = crate::cli::mcp::telegram_bot(tg, kc.as_ref(), config_dir, account_dir)?;
     let transport = TelegramApproval::new(bot.clone()).with_timeout(tg.timeout_seconds);
     let pressed = check_telegram(&bot, &transport, tg.chat_id).await?;
     eprintln!(
@@ -209,7 +210,7 @@ mod telegram_test_tests {
 
     fn test_bot(server: &MockServer, dir: &Path) -> Arc<TelegramBot> {
         Arc::new(
-            TelegramBot::new(Secret::new("TESTTOKEN".into()), 42, dir)
+            TelegramBot::new(Secret::new("TESTTOKEN".into()), 42, dir, None)
                 .with_api_base(&server.uri(), 0),
         )
     }

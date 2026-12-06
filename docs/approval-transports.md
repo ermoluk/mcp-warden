@@ -227,8 +227,9 @@ which button you pressed — or what to fix if no press arrives.
 ### `/lock` from your phone
 
 Send `/lock` (optionally `/lock <reason>`) to the bot from the configured
-chat and mcp-warden locks, exactly like `mcp-warden lock`: every MCP server
-refuses every call from its next one on, and the bot confirms. Unlocking
+chat and mcp-warden locks, exactly like `mcp-warden lock`: every MCP server,
+on this config dir or any other, refuses every call from its next one on, and
+the bot confirms. Unlocking
 still needs `mcp-warden unlock` on the computer. `/lock` from any other chat
 is ignored.
 

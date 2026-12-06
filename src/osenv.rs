@@ -14,6 +14,41 @@ pub fn account_home() -> Option<PathBuf> {
     imp::account_home()
 }
 
+/// The account's own config dir: the platform default config dir, worked
+/// out from the OS account rather than the environment, so neither `HOME`
+/// nor `XDG_CONFIG_HOME` moves it (audit 2026-12, X8).
+///
+/// - macOS: `<account home>/Library/Application Support/io.mcp-warden.mcp-warden`
+/// - other Unix: `<account home>/.config/mcp-warden` (`XDG_CONFIG_HOME` is
+///   not read)
+/// - Windows: `<Roaming AppData known folder>\mcp-warden\mcp-warden\config`
+///
+/// In an environment nobody changed this is the default config dir. The
+/// kill switch is also written here, so a lock reaches servers started on
+/// any other config dir, and it is the one config dir where confirmations
+/// made before they named their dir still count.
+pub fn account_config_dir() -> Option<PathBuf> {
+    #[cfg(target_os = "macos")]
+    {
+        account_home().map(|h| h.join("Library/Application Support/io.mcp-warden.mcp-warden"))
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        account_home().map(|h| h.join(".config").join("mcp-warden"))
+    }
+    #[cfg(windows)]
+    {
+        // SHGetKnownFolderPath(FOLDERID_RoamingAppData), where `directories`
+        // puts the default config dir; it reads no environment variable.
+        dirs_sys::known_folder_roaming_app_data()
+            .map(|d| d.join("mcp-warden").join("mcp-warden").join("config"))
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        None
+    }
+}
+
 /// Windows' `System32` directory, from the System known folder — never
 /// from `SystemRoot` / `windir`.
 #[cfg(windows)]
@@ -117,6 +152,25 @@ mod tests {
         };
         let home = account_home().map(|h| h.display().to_string());
         std::fs::write(out, home.unwrap_or_default()).unwrap();
+    }
+
+    /// In the test process nobody moved `HOME`, so the account's config
+    /// dir is where `directories` puts the default one.
+    #[cfg(unix)]
+    #[test]
+    fn the_account_config_dir_is_the_default_config_dir_under_the_account_home() {
+        let dir = account_config_dir().expect("the account has a config dir");
+        assert!(
+            dir.starts_with(account_home().unwrap()),
+            "{}",
+            dir.display()
+        );
+        let suffix = if cfg!(target_os = "macos") {
+            "Library/Application Support/io.mcp-warden.mcp-warden"
+        } else {
+            ".config/mcp-warden"
+        };
+        assert!(dir.ends_with(suffix), "{}", dir.display());
     }
 
     #[cfg(unix)]

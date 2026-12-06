@@ -29,7 +29,12 @@ pub struct DoctorArgs {
     pub format: String,
 }
 
-pub async fn run(args: DoctorArgs, config_dir: &Path, store: Arc<dyn KeychainStore>) -> Result<()> {
+pub async fn run(
+    args: DoctorArgs,
+    config_dir: &Path,
+    account_dir: Option<&Path>,
+    store: Arc<dyn KeychainStore>,
+) -> Result<()> {
     let kc = store.as_ref();
     let cfg_path = config_dir.join("config.toml");
     let db_path = config_dir.join("audit.db");
@@ -64,7 +69,8 @@ pub async fn run(args: DoctorArgs, config_dir: &Path, store: Arc<dyn KeychainSto
         .filter(|n| !mcp_warden_core::stamp::is_reserved_name(n))
         .collect();
     println!("secrets:    {} stored", names.len());
-    match crate::executor::lock::read(&config_dir.join(crate::executor::lock::LOCK_FILE)) {
+    let lock_paths = crate::executor::lock::paths(config_dir, account_dir);
+    match crate::executor::lock::read_any(&lock_paths) {
         Some(info) => println!(
             "lock:       LOCKED — {} (`mcp-warden unlock`)",
             info.describe()
@@ -126,7 +132,7 @@ pub async fn run(args: DoctorArgs, config_dir: &Path, store: Arc<dyn KeychainSto
             // policy and the audit log like a `proxy_http` call, so a
             // `prompt` preset — or an `auto` one nobody confirmed — asks a
             // human first (with --include-prompt).
-            let transports = crate::cli::mcp::build_approval(&cfg, kc, config_dir)?;
+            let transports = crate::cli::mcp::build_approval(&cfg, kc, config_dir, account_dir)?;
             std::fs::create_dir_all(config_dir).map_err(mcp_warden_core::error::WardenError::Io)?;
             let audit = Arc::new(LocalSqlite::open(&db_path)?);
             let exec = ActionExecutor::new(
@@ -135,7 +141,7 @@ pub async fn run(args: DoctorArgs, config_dir: &Path, store: Arc<dyn KeychainSto
                 transports.fallback,
                 audit,
             )
-            .with_lock(config_dir.join(crate::executor::lock::LOCK_FILE))
+            .with_lock(lock_paths)
             .with_state_dir(config_dir.to_path_buf());
             let results = run_probes(&cfg, kc, &args, &exec).await;
             match args.format.as_str() {

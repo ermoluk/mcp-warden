@@ -22,10 +22,12 @@ use std::sync::Arc;
 /// audit log, for confirmations made from the CLI.
 pub fn executor(
     config_dir: &Path,
+    account_dir: Option<&Path>,
     cfg: &Config,
     store: Arc<dyn KeychainStore>,
 ) -> Result<ActionExecutor> {
-    let transports = crate::cli::mcp::build_confirmation_approval(cfg, store.as_ref(), config_dir)?;
+    let transports =
+        crate::cli::mcp::build_confirmation_approval(cfg, store.as_ref(), config_dir, account_dir)?;
     std::fs::create_dir_all(config_dir).map_err(WardenError::Io)?;
     let audit = Arc::new(LocalSqlite::open(&config_dir.join("audit.db"))?);
     Ok(ActionExecutor::new(
@@ -98,6 +100,7 @@ pub async fn ensure_server_confirmed(
 pub async fn confirm_cmd(
     names: Vec<String>,
     config_path: &Path,
+    account_dir: Option<&Path>,
     store: Arc<dyn KeychainStore>,
 ) -> Result<()> {
     let raw = std::fs::read_to_string(config_path).map_err(WardenError::Io)?;
@@ -121,7 +124,7 @@ pub async fn confirm_cmd(
         return Ok(());
     }
     let config_dir = config_path.parent().unwrap_or(Path::new("."));
-    let exec = executor(config_dir, &cfg, store)?;
+    let exec = executor(config_dir, account_dir, &cfg, store)?;
     for p in wanted {
         match confirm_preset(&exec, p).await {
             Ok(()) => eprintln!("Confirmed '{}'.", p.name),
@@ -140,6 +143,7 @@ pub async fn confirm_cmd(
 pub async fn confirm_if_auto(
     name: &str,
     config_path: &Path,
+    account_dir: Option<&Path>,
     store: Arc<dyn KeychainStore>,
 ) -> Result<()> {
     let raw = std::fs::read_to_string(config_path).map_err(WardenError::Io)?;
@@ -148,7 +152,7 @@ pub async fn confirm_if_auto(
         return Ok(());
     };
     let config_dir = config_path.parent().unwrap_or(Path::new("."));
-    let exec = executor(config_dir, &cfg, store)?;
+    let exec = executor(config_dir, account_dir, &cfg, store)?;
     confirm_preset(&exec, p).await.map_err(|e| {
         WardenError::Validation(format!(
             "'{name}' is saved but not confirmed ({e}); until `mcp-warden preset confirm \

@@ -72,14 +72,16 @@ pub enum Command {
         #[command(subcommand)]
         cmd: server::ServerCmd,
     },
-    /// Kill switch: every MCP server refuses every call from its next one on.
+    /// Kill switch: every MCP server, whatever config dir it was started on,
+    /// refuses every call from its next one on.
     Lock {
         /// Why — shown by `unlock` and recorded in the audit log.
         #[arg(long)]
         reason: Option<String>,
     },
-    /// Remove the lock after a human approves it (dialog / notification /
-    /// Telegram). Servers that saw the lock stay locked until they restart.
+    /// Remove the lock — this config dir's and the account-wide one — after
+    /// a human approves it (dialog / notification / Telegram). Servers that
+    /// saw the lock stay locked until they restart.
     Unlock,
     /// Start a local read-only web UI (binds 127.0.0.1 only).
     Web {
@@ -103,6 +105,26 @@ pub fn keychain_for_env() -> Arc<dyn mcp_warden_core::keychain::KeychainStore> {
     Arc::new(mcp_warden_core::keychain::system::SystemKeychain::new())
 }
 
+/// The account's own config dir (`osenv::account_config_dir`), which the
+/// caller cannot move: `lock` writes the kill switch there as well as in
+/// the config dir, every server honours it, and confirmations made before
+/// they named their config dir count only there (audit 2026-12, X8).
+///
+/// In debug builds, `MCP_WARDEN_ACCOUNT_DIR` overrides it, so tests never
+/// read or write the developer's real home. Release builds ignore the
+/// variable: whoever starts the process chooses its environment (T11), and
+/// an agent that could name this dir could put its servers out of reach of
+/// the user's lock again.
+pub fn account_dir_for_env() -> Option<PathBuf> {
+    #[cfg(debug_assertions)]
+    {
+        if let Some(dir) = std::env::var_os("MCP_WARDEN_ACCOUNT_DIR") {
+            return Some(PathBuf::from(dir));
+        }
+    }
+    crate::osenv::account_config_dir()
+}
+
 /// Resolve the config directory.
 ///
 /// `MCP_WARDEN_CONFIG_DIR` env var overrides; otherwise the platform default
@@ -116,4 +138,75 @@ pub fn config_dir_for_env() -> PathBuf {
         .parent()
         .map(std::path::Path::to_path_buf)
         .unwrap_or_else(|| PathBuf::from("."))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Helper for the test below: runs in a child process with the
+    /// environment that test sets, and writes what it resolved.
+    #[test]
+    #[ignore = "helper: runs only in the child process the test below starts"]
+    fn account_dir_child() {
+        let Ok(out) = std::env::var("ACCOUNT_DIR_OUT") else {
+            return;
+        };
+        let dir = account_dir_for_env().map(|d| d.display().to_string());
+        std::fs::write(out, dir.unwrap_or_default()).unwrap();
+    }
+
+    /// Resolve the account dir in a child process started with `env`.
+    /// Nothing is written there; it is only computed.
+    fn account_dir_in_child(env: &[(&str, &std::path::Path)], unset: &[&str]) -> String {
+        let dir = tempfile::tempdir().unwrap();
+        let out = dir.path().join("account");
+        let mut child = std::process::Command::new(std::env::current_exe().unwrap());
+        child
+            .args([
+                "--exact",
+                "cli::tests::account_dir_child",
+                "--ignored",
+                "--test-threads=1",
+            ])
+            .env("ACCOUNT_DIR_OUT", &out);
+        for (k, v) in env {
+            child.env(k, v);
+        }
+        for k in unset {
+            child.env_remove(k);
+        }
+        assert!(child.output().unwrap().status.success());
+        std::fs::read_to_string(&out).unwrap()
+    }
+
+    /// Audit 2026-12, X8: the account dir — where `lock` writes the lock
+    /// every server honours — comes from the OS account. An agent that
+    /// starts mcp-warden with its own `HOME` / `XDG_CONFIG_HOME` does not
+    /// move it into a dir of its choosing.
+    #[cfg(unix)]
+    #[test]
+    fn home_and_xdg_config_home_do_not_move_the_account_dir() {
+        let fake = tempfile::tempdir().unwrap();
+        let xdg = fake.path().join(".config");
+        let seen = account_dir_in_child(
+            &[("HOME", fake.path()), ("XDG_CONFIG_HOME", &xdg)],
+            &["MCP_WARDEN_ACCOUNT_DIR"],
+        );
+        let want = crate::osenv::account_config_dir().unwrap();
+        assert_eq!(seen, want.display().to_string());
+        assert!(
+            !std::path::Path::new(&seen).starts_with(fake.path()),
+            "{seen} is inside the fake home"
+        );
+    }
+
+    /// The test-only override, honoured in debug builds (release builds do
+    /// not read it).
+    #[test]
+    fn debug_builds_take_the_account_dir_from_mcp_warden_account_dir() {
+        let dir = tempfile::tempdir().unwrap();
+        let seen = account_dir_in_child(&[("MCP_WARDEN_ACCOUNT_DIR", dir.path())], &[]);
+        assert_eq!(seen, dir.path().display().to_string());
+    }
 }

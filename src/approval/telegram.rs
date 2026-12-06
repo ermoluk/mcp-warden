@@ -76,8 +76,8 @@ pub struct TelegramBot {
     api_base: String,
     /// `<config dir>/telegram`: poll lock, shared offset, inbox.
     dir: PathBuf,
-    /// `<config dir>/lock`, written by `/lock`.
-    lock_path: PathBuf,
+    /// The config dir's and the account's lock files, written by `/lock`.
+    lock_paths: Vec<PathBuf>,
     poll_timeout_secs: u64,
     /// Buttons of this process's waiting prompts: token → (prompt id,
     /// message id, what the button means).
@@ -92,7 +92,14 @@ pub struct TelegramBot {
 impl TelegramBot {
     /// `bot_token` comes from the OS keychain; `chat_id` is the one chat
     /// allowed to approve and to lock; `config_dir` holds the shared state.
-    pub fn new(bot_token: Secret, chat_id: i64, config_dir: &Path) -> Self {
+    /// `/lock` writes the lock in `config_dir` and in `account_dir`, like
+    /// `mcp-warden lock`.
+    pub fn new(
+        bot_token: Secret,
+        chat_id: i64,
+        config_dir: &Path,
+        account_dir: Option<&Path>,
+    ) -> Self {
         let client = reqwest::Client::builder()
             .timeout(Duration::from_secs(POLL_TIMEOUT_SECS + 10))
             .build()
@@ -103,7 +110,7 @@ impl TelegramBot {
             client,
             api_base: "https://api.telegram.org".into(),
             dir: config_dir.join("telegram"),
-            lock_path: config_dir.join(lock::LOCK_FILE),
+            lock_paths: lock::paths(config_dir, account_dir),
             poll_timeout_secs: POLL_TIMEOUT_SECS,
             pending: Mutex::new(HashMap::new()),
             decided: Mutex::new(HashMap::new()),
@@ -269,7 +276,7 @@ impl TelegramBot {
 
     /// `/lock [reason]` from the configured chat.
     async fn lock_from_telegram(&self, reason: &str) {
-        let reply = if lock::is_present(&self.lock_path) {
+        let reply = if self.lock_paths.iter().all(|p| lock::is_present(p)) {
             "mcp-warden is already locked.".to_string()
         } else {
             let reason = sanitise_for_prompt(reason.trim(), 200);
@@ -281,11 +288,23 @@ impl TelegramBot {
                     format!("Telegram /lock: {reason}")
                 }),
             };
-            match lock::write(&self.lock_path, &info) {
-                Ok(()) => "🔒 mcp-warden is locked. Every MCP server refuses every call from its \
-                     next one on. Unlock on the computer: `mcp-warden unlock`."
+            // The paths stay on this machine: only the count goes to the chat.
+            let done = lock::engage(&self.lock_paths, &info);
+            for failed in &done.failed {
+                tracing::warn!("Telegram /lock: could not write the lock file {failed}");
+            }
+            match (done.written, done.failed.len()) {
+                (_, 0) => "🔒 mcp-warden is locked. Every MCP server, on any config dir, refuses \
+                     every call from its next one on. Unlock on the computer: `mcp-warden unlock`."
                     .to_string(),
-                Err(e) => format!("Could not lock mcp-warden: {e}"),
+                (0, _) => "Could not lock mcp-warden: no lock file could be written. Run \
+                     `mcp-warden lock` on the computer."
+                    .to_string(),
+                (_, n) => format!(
+                    "🔒 mcp-warden is locked, but {n} lock file(s) could not be written, so \
+                     servers that only watch those are not stopped. Run `mcp-warden lock` on \
+                     the computer."
+                ),
             }
         };
         let _ = self.send_message(&reply, None).await;
@@ -754,7 +773,7 @@ mod tests {
 
     fn bot(server: &MockServer, dir: &Path) -> Arc<TelegramBot> {
         Arc::new(
-            TelegramBot::new(Secret::new("TESTTOKEN".into()), CHAT, dir)
+            TelegramBot::new(Secret::new("TESTTOKEN".into()), CHAT, dir, None)
                 .with_api_base(&server.uri(), 0),
         )
     }
@@ -838,6 +857,7 @@ mod tests {
             Secret::new("t".into()),
             CHAT,
             Path::new("."),
+            None,
         )));
         let at = "s".repeat(tg.max_summary_chars());
         let mut r = req();
@@ -907,6 +927,7 @@ mod tests {
                 Secret::new("t".into()),
                 CHAT,
                 Path::new("."),
+                None,
             )))
         };
         assert_eq!(tg().timeout(), Duration::from_secs(120));
@@ -1092,18 +1113,29 @@ mod tests {
     #[tokio::test]
     async fn lock_from_the_configured_chat_locks_and_replies() {
         let dir = tempfile::tempdir().unwrap();
+        let account = tempfile::tempdir().unwrap();
         let server = telegram(json!([
             text(1, 999, "/lock not you"),
             text(2, CHAT, "/lock agent went rogue"),
         ]))
         .await;
-        let bot = bot(&server, dir.path());
+        let bot = TelegramBot::new(
+            Secret::new("TESTTOKEN".into()),
+            CHAT,
+            dir.path(),
+            Some(account.path()),
+        )
+        .with_api_base(&server.uri(), 0);
         assert!(bot.poll_once(0).await);
-        let info = lock::read(&dir.path().join(lock::LOCK_FILE)).expect("locked");
-        assert_eq!(
-            info.reason.as_deref(),
-            Some("Telegram /lock: agent went rogue")
-        );
+        // Like `mcp-warden lock`: this config dir's lock and the account's,
+        // which servers on every config dir watch (audit 2026-12, X8).
+        for path in lock::paths(dir.path(), Some(account.path())) {
+            let info = lock::read(&path).expect("locked");
+            assert_eq!(
+                info.reason.as_deref(),
+                Some("Telegram /lock: agent went rogue")
+            );
+        }
 
         let replies: Vec<String> = server
             .received_requests()

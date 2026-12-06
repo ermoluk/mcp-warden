@@ -139,9 +139,9 @@ mcp-warden run github               # what the rewired entry runs: the server, w
 | `mcp-warden preset test <name> GET /path`  | Policy simulator: would this call be allowed, and why? Sends nothing (`--command`, `--get`/`--put`, `--query` for other tools) |
 | `mcp-warden preset grant <name> --for 1h`  | Time-limited access: calls are refused after the window (`--permanent` clears it) |
 | `mcp-warden preset revoke <name>`          | End access to a preset now (next server start; `lock` for immediately) |
-| `mcp-warden lock [--reason …]`             | Kill switch: every MCP server refuses every call from its next one on (or send `/lock` to the Telegram bot) |
+| `mcp-warden lock [--reason …]`             | Kill switch: every MCP server, whatever config dir it was started on, refuses every call from its next one on (or send `/lock` to the Telegram bot) |
 | `mcp-warden approval telegram-test`        | Check the Telegram setup: token, chat, a test prompt you answer |
-| `mcp-warden unlock`                        | Remove the lock after a human approves it in the dialog / Telegram |
+| `mcp-warden unlock`                        | Remove the lock (this config dir's and the account-wide one) after a human approves it in the dialog / Telegram |
 | `mcp-warden scan`                          | Find plaintext keys in MCP client configs and `.env` files (never prints values) |
 | `mcp-warden import`                        | Move the keys `scan` found into the keychain and point the client at `mcp-warden run` |
 | `mcp-warden server add <name> --env VAR [--path DIRS] -- <cmd…>` | Wrap another MCP server; its key is read from stdin into the keychain |
@@ -227,7 +227,7 @@ Compared with Keyward 0.1.1, Wundervault MCP server 2.1.0 and Janee 0.16.0, from
 - Default approval policy is `prompt`; `auto` requires `--confirm-auto` at preset creation and a human confirmation in the approval prompt, bound to the preset's exact form — an edited `auto` preset asks again until `mcp-warden preset confirm`.
 - The MCP server loads and validates `config.toml` once at startup and never re-reads it: restart the server after editing presets.
 - Audit log is append-only — the trait surface itself contains no `delete` / `clear` method.
-- `mcp-warden lock` stops every running server at its next call; a server that has seen the lock stays locked until it restarts, and `unlock` needs a human to approve it.
+- `mcp-warden lock` stops every running server at its next call; a server that has seen the lock stays locked until it restarts, and `unlock` needs a human to approve it. The lock is also written to your account's own config dir, found from the OS account rather than `HOME` / `XDG_CONFIG_HOME`, and every server honours it — so a server an agent starts on a config dir of its own (`MCP_WARDEN_CONFIG_DIR`) is stopped too.
 - Presets can cap and trim what `proxy_http` hands the agent (`max_response_bytes`, `response_fields`); a credential the upstream echoes back is always scrubbed.
 - `ssh_exec` refuses shell syntax whatever the preset's patterns allow, because sshd runs every command through the remote login shell. For a second allow-list on the server — a dedicated account, `command=` / `ForceCommand` and a gate script — see [`docs/ssh-hardening.md`](docs/ssh-hardening.md).
 - Wrapped servers (`mcp-warden run`) only get keys stored for them (`server/<name>/<VAR>`), never a preset's secret. Their command is fixed in the config and found in the entry's own `path`, not the caller's `PATH`; they start with a cleared environment, and the program is part of what you confirm. The key is still visible to the process it is handed to.

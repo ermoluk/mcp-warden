@@ -3,10 +3,20 @@ use predicates::prelude::*;
 use std::fs;
 use std::path::Path;
 
+/// Every command runs with the in-memory keychain, and with an account dir
+/// (the debug-only `MCP_WARDEN_ACCOUNT_DIR`) under the target dir that no
+/// test locks, so no test reads or writes the developer's real home. A test
+/// that runs `lock` sets an account dir of its own.
 fn cmd() -> Command {
     let mut c = Command::cargo_bin("mcp-warden").unwrap();
-    c.env("MCP_WARDEN_BACKEND", "memory");
+    c.env("MCP_WARDEN_BACKEND", "memory")
+        .env("MCP_WARDEN_ACCOUNT_DIR", unlocked_account_dir());
     c
+}
+
+/// An account dir nobody locks; it is not even created.
+fn unlocked_account_dir() -> std::path::PathBuf {
+    Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("account-{}", std::process::id()))
 }
 
 /// Seed a config dir with a single preset that has approval = "prompt"
@@ -989,12 +999,26 @@ fn run_refuses_missing_secret_unknown_server_and_lock_without_stdout() {
         "keychain has no 'server/gh/TOKEN'",
     ));
     run("nope").stderr(predicate::str::contains("no [[server]] named 'nope'"));
+    let account = tempfile::tempdir().unwrap();
     cmd()
         .env("MCP_WARDEN_CONFIG_DIR", tmp.path())
+        .env("MCP_WARDEN_ACCOUNT_DIR", account.path())
         .args(["lock"])
         .assert()
         .success();
     run("gh").stderr(predicate::str::contains("locked"));
+    // A wrapped server started on another config dir is stopped by the
+    // account's lock (audit 2026-12, X8).
+    let other = tempfile::tempdir().unwrap();
+    cmd()
+        .env("MCP_WARDEN_CONFIG_DIR", other.path())
+        .env("MCP_WARDEN_ACCOUNT_DIR", account.path())
+        .env("MCP_WARDEN_APPROVAL_TRANSPORT", "test-deny")
+        .args(["run", "gh"])
+        .assert()
+        .failure()
+        .stdout("")
+        .stderr(predicate::str::contains("locked"));
 }
 
 /// A token-shaped fake, built at runtime so no token literal sits in the

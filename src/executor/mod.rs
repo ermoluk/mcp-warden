@@ -425,9 +425,10 @@ impl ActionExecutor {
         }
     }
 
-    /// Watch this lock file (`<config dir>/lock`) for the kill switch.
-    pub fn with_lock(mut self, path: std::path::PathBuf) -> Self {
-        self.lock = lock::LockState::at(path);
+    /// Watch these lock files for the kill switch (`lock::paths`: the
+    /// config dir's and the account's); any one of them locks.
+    pub fn with_lock(mut self, paths: Vec<std::path::PathBuf>) -> Self {
+        self.lock = lock::LockState::at(paths);
         self
     }
 
@@ -437,7 +438,7 @@ impl ActionExecutor {
         self
     }
 
-    /// Look at the lock file every `every`, so the server latches a lock
+    /// Look at the lock files every `every`, so the server latches a lock
     /// even if the file is gone again before the next call (an agent that
     /// deletes it right after `mcp-warden lock`). The task ends when the
     /// executor does.
@@ -880,7 +881,7 @@ mod tests {
             .unwrap();
         });
         let (exec, _audit_dir) = exec_with(approval, None);
-        let exec = exec.with_lock(lock_path);
+        let exec = exec.with_lock(vec![lock_path]);
         let err = exec
             .authorise(
                 &preset_with_window(Some(600)),
@@ -963,7 +964,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let lock_path = dir.path().join(lock::LOCK_FILE);
         let (exec, _audit_dir) = exec_with(never_called(), None);
-        let exec = Arc::new(exec.with_lock(lock_path.clone()));
+        let exec = Arc::new(exec.with_lock(vec![lock_path.clone()]));
         let _watcher = exec.clone().watch_lock(Duration::from_millis(10));
         lock::write(
             &lock_path,
@@ -975,6 +976,36 @@ mod tests {
         .unwrap();
         tokio::time::sleep(Duration::from_millis(100)).await;
         std::fs::remove_file(&lock_path).unwrap();
+        let err = exec
+            .check_lock("p", "proxy_http", "GET /x")
+            .await
+            .unwrap_err();
+        assert!(matches!(err, WardenError::Locked));
+    }
+
+    /// Audit 2026-12, X8: a server on its own config dir is stopped by the
+    /// lock in the account's dir, which the agent cannot choose, and
+    /// latches it like its own.
+    #[tokio::test]
+    async fn the_accounts_lock_stops_a_server_on_another_config_dir() {
+        let config = tempfile::tempdir().unwrap();
+        let account = tempfile::tempdir().unwrap();
+        let paths = lock::paths(config.path(), Some(account.path()));
+        let (exec, _audit_dir) = exec_with(never_called(), None);
+        let exec = Arc::new(exec.with_lock(paths));
+        let _watcher = exec.clone().watch_lock(Duration::from_millis(10));
+        exec.check_lock("p", "proxy_http", "GET /x").await.unwrap();
+        let account_lock = account.path().join(lock::LOCK_FILE);
+        lock::write(
+            &account_lock,
+            &lock::LockInfo {
+                since: chrono::Utc::now(),
+                reason: None,
+            },
+        )
+        .unwrap();
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        std::fs::remove_file(&account_lock).unwrap();
         let err = exec
             .check_lock("p", "proxy_http", "GET /x")
             .await
@@ -1638,7 +1669,7 @@ mod tests {
             calls: AtomicUsize::new(0),
         });
         let (exec, _audit_dir) = exec_with(counter.clone(), None);
-        let exec = exec.with_lock(lock_path.clone());
+        let exec = exec.with_lock(vec![lock_path.clone()]);
         let p = preset_with_window(Some(600));
         let _ = exec.authorise(&p, "proxy_http", "x", false).await.unwrap();
         assert!(exec.active_window(&p.name, "proxy_http").await.is_some());
