@@ -407,3 +407,76 @@ async fn failing_upstreams_never_leak_query_oauth2_or_sigv4_secrets() {
         assert_no_secret("audit.db", &audit, secret);
     }
 }
+
+/// Audit 2026-12, X7. The tests above call the tool methods directly, so
+/// they never pass through rmcp's service loop — which logs every result it
+/// sends at debug level (`response message … result=…`). Whoever starts
+/// the server sets `RUST_LOG` (the user while debugging, or the agent in a
+/// client config's `env`), and stderr goes to the client's log files. A
+/// value revealed by `get_secret_for_env` must still never reach a log
+/// (invariant 1; T2).
+#[tokio::test]
+#[ignore = "audit 2026-12 X7: rmcp logs tool results at debug, get_secret_for_env's value included"]
+async fn audit_2026_12_x7_a_revealed_secret_never_reaches_the_log() {
+    use rmcp::ServiceExt;
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+    let (logs, _guard) = capture_logs();
+    let presets = toml::from_str::<Config>(
+        r#"
+        [[preset]]
+        name = "web"
+        type = "http"
+        description = "web"
+        base_url = "https://127.0.0.1:9"
+        auth = { type = "bearer", secret = "web_tok" }
+        allowed_methods = ["GET"]
+        approval = "prompt"
+        "#,
+    )
+    .unwrap()
+    .preset;
+    let dir = tempfile::tempdir().unwrap();
+    let executor = Arc::new(ActionExecutor::new(
+        CountingKeychain::with(SECRETS),
+        CountingApproval::new(ApprovalDecision::Approved),
+        None,
+        Arc::new(LocalSqlite::open(&dir.path().join("audit.db")).unwrap()),
+    ));
+    let server = WardenServer::new(Arc::new(FrozenSource::new(presets)), executor)
+        .with_revealable(["web_tok".to_string()]);
+
+    let (client, server_io) = tokio::io::duplex(1 << 20);
+    let (server_read, server_write) = tokio::io::split(server_io);
+    tokio::spawn(async move {
+        if let Ok(running) = server.serve((server_read, server_write)).await {
+            let _ = running.waiting().await;
+        }
+    });
+    let (client_read, mut client_write) = tokio::io::split(client);
+    let mut lines = BufReader::new(client_read).lines();
+    let mut send = async |msg: Value| {
+        client_write
+            .write_all(format!("{msg}\n").as_bytes())
+            .await
+            .unwrap();
+    };
+    send(
+        json!({ "jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {
+        "protocolVersion": "2025-11-25", "capabilities": {},
+        "clientInfo": { "name": "x7", "version": "0" } } }),
+    )
+    .await;
+    let _ = lines.next_line().await.unwrap();
+    send(json!({ "jsonrpc": "2.0", "method": "notifications/initialized" })).await;
+    send(
+        json!({ "jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {
+        "name": "get_secret_for_env", "arguments": { "name": "web_tok" } } }),
+    )
+    .await;
+    let answer = lines.next_line().await.unwrap().unwrap();
+    assert!(
+        answer.contains(SECRETS[0].1),
+        "the value is revealed: {answer}"
+    );
+    assert_no_secret("the log", &logs.text(), SECRETS[0].1);
+}

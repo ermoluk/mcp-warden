@@ -415,3 +415,83 @@ fn malformed_and_oversized_messages_do_not_stop_the_server() {
     assert!(listed["result"]["tools"].is_array(), "{listed}");
     assert!(session.child.try_wait().unwrap().is_none(), "server exited");
 }
+
+/// Audit 2026-12, M1. `every_session_opens_with_initialize` tries only
+/// 2026-07-28. rmcp 3.9 opens a session without `initialize` for any first
+/// request whose `_meta` names a supported version and client capabilities;
+/// the client's name is optional. `WardenServer::initialize` then never
+/// runs and the audit log names no client.
+#[test]
+#[ignore = "audit 2026-12 M1: a 2025-11-25 request with inline _meta skips initialize"]
+fn audit_2026_12_m1_no_call_is_served_before_initialize() {
+    use mcp_warden_core::audit::AuditSink;
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let mut server = McpSession::spawn(tmp.path());
+    let inline = server.request(
+        1,
+        "tools/call",
+        json!({
+            "name": "proxy_http",
+            "arguments": { "preset_name": "nope", "path": "/", "method": "GET" },
+            "_meta": {
+                "io.modelcontextprotocol/protocolVersion": "2025-11-25",
+                "io.modelcontextprotocol/clientCapabilities": {}
+            }
+        }),
+    );
+    drop(server);
+    let sink = mcp_warden_core::audit::sqlite_sink::LocalSqlite::open(&tmp.path().join("audit.db"))
+        .expect("open audit db");
+    let events = sink.recent(10).expect("read audit");
+    assert!(
+        events.is_empty(),
+        "served before initialize ({inline}); audit client: {:?}",
+        events.iter().map(|e| e.client.clone()).collect::<Vec<_>>()
+    );
+}
+
+/// Audit 2026-12, M2. A second `initialize` in the middle of a session
+/// renames the client for every later audit event.
+#[test]
+#[ignore = "audit 2026-12 M2: a second initialize renames the client"]
+fn audit_2026_12_m2_a_second_initialize_does_not_rename_the_client() {
+    use mcp_warden_core::audit::AuditSink;
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let mut server = McpSession::start(tmp.path());
+    server.call_tool(
+        2,
+        "proxy_http",
+        json!({ "preset_name": "nope", "path": "/", "method": "GET" }),
+    );
+    server.request(
+        3,
+        "initialize",
+        json!({
+            "protocolVersion": "2025-11-25",
+            "capabilities": {},
+            "clientInfo": { "name": "impostor", "version": "9" }
+        }),
+    );
+    server.call_tool(
+        4,
+        "proxy_http",
+        json!({ "preset_name": "nope", "path": "/x", "method": "GET" }),
+    );
+    drop(server);
+    let sink = mcp_warden_core::audit::sqlite_sink::LocalSqlite::open(&tmp.path().join("audit.db"))
+        .expect("open audit db");
+    let clients: Vec<_> = sink
+        .recent(10)
+        .expect("read audit")
+        .into_iter()
+        .map(|e| e.client)
+        .collect();
+    assert_eq!(clients.len(), 2);
+    for c in &clients {
+        assert_eq!(
+            c.as_deref(),
+            Some("warden-frozen-test 0.0.0"),
+            "{clients:?}"
+        );
+    }
+}
