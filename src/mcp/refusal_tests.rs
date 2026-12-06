@@ -817,7 +817,6 @@ impl mcp_warden_core::approval::ApprovalTransport for HeldApproval {
 /// up. A late "Approve" must not run a request nobody is waiting for any
 /// more, and the audit log must still say how the call ended.
 #[tokio::test]
-#[ignore = "audit 2026-12 Q3: a cancelled call still runs after a late approval"]
 async fn audit_2026_12_q3_a_cancelled_call_does_not_run() {
     use rmcp::ServiceExt;
     use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
@@ -894,6 +893,13 @@ async fn audit_2026_12_q3_a_cancelled_call_does_not_run() {
     let events = audit.recent(5).unwrap();
     assert_eq!(ran, 0, "the cancelled call ran; audit: {events:?}");
     assert!(events[0].outcome.is_some(), "{:?}", events[0]);
+    assert_eq!(events[0].decision, None, "nobody decided");
+    assert_eq!(
+        events[0].outcome,
+        Some(mcp_warden_core::audit::AuditOutcome::Err {
+            message: crate::executor::NOT_DECIDED.into()
+        })
+    );
 }
 
 /// Audit 2026-12, X3. `approval_window_seconds` has no upper bound — in

@@ -694,14 +694,30 @@ impl ServerHandler for WardenServer {
     }
 
     /// Call a tool, once the client has introduced itself (`initialize`).
+    ///
+    /// A call the client cancels (`notifications/cancelled`) is dropped
+    /// where it stands: rmcp only cancels `context.ct`, so without this a
+    /// call waiting for approval ran when a late Approve came, for nobody
+    /// (audit 2026-12, Q3). Dropped before the approval it never runs, and
+    /// the prompt goes with it (a dialog's process is killed, a Telegram
+    /// message loses its buttons); dropped while it runs, the request in
+    /// flight is abandoned. Either way its audit event gets its outcome from
+    /// the `Authorised` guard. rmcp sends no response to a cancelled request.
     async fn call_tool(
         &self,
         request: CallToolRequestParams,
         context: RequestContext<RoleServer>,
     ) -> Result<CallToolResponse, McpError> {
         self.require_initialized()?;
+        let cancelled = context.ct.clone();
         let call = rmcp::handler::server::tool::ToolCallContext::new(self, request, context);
-        self.tool_router.call(call).await
+        tokio::select! {
+            biased;
+            () = cancelled.cancelled() => {
+                Err(McpError::invalid_request("cancelled by the client", None))
+            }
+            result = self.tool_router.call(call) => result,
+        }
     }
 
     /// Only the protocol versions that open with `initialize`, the one

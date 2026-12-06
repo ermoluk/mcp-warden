@@ -558,10 +558,16 @@ impl ApprovalTransport for TelegramApproval {
             buttons,
         };
         bot.register(&prompt);
+        let mut waiting = Waiting {
+            bot: bot.clone(),
+            prompt,
+            body: body.clone(),
+            answered: false,
+        };
 
         let deadline = tokio::time::Instant::now() + self.prompt_timeout;
         let decision = loop {
-            if let Some(d) = bot.take_decision(&prompt) {
+            if let Some(d) = bot.take_decision(&waiting.prompt) {
                 break d;
             }
             let now = tokio::time::Instant::now();
@@ -576,7 +582,8 @@ impl ApprovalTransport for TelegramApproval {
                 tokio::time::sleep(WAIT_TICK.min(remaining)).await;
             }
         };
-        bot.forget(&prompt);
+        waiting.answered = true;
+        drop(waiting);
 
         let label = match (decision, &window) {
             (ApprovalDecision::ApprovedForWindow, Some(window)) => format!("✓ {window}"),
@@ -594,6 +601,42 @@ impl ApprovalTransport for TelegramApproval {
 
     fn max_summary_chars(&self) -> usize {
         MAX_SUMMARY_CHARS
+    }
+}
+
+/// A prompt `request` is waiting on. However the wait ends its buttons are
+/// forgotten; if it ends without an answer because the request was dropped
+/// — the client cancelled the call (audit 2026-12, Q3) — the message also
+/// loses its buttons, so the chat shows nothing to press for a call nobody
+/// waits for. A late press could approve nothing anyway: its token is no
+/// longer known, and every prompt gets fresh tokens.
+struct Waiting {
+    bot: Arc<TelegramBot>,
+    prompt: Prompt,
+    /// The message text, kept when the buttons are taken off.
+    body: String,
+    answered: bool,
+}
+
+impl Drop for Waiting {
+    fn drop(&mut self) {
+        self.bot.forget(&self.prompt);
+        if self.answered {
+            return;
+        }
+        // Editing the message needs the runtime; without one (the process
+        // is ending) the buttons stay, and pressing them does nothing.
+        if let Ok(runtime) = tokio::runtime::Handle::try_current() {
+            let bot = self.bot.clone();
+            let message_id = self.prompt.message_id;
+            let text = format!(
+                "{}\n\n⊘ Cancelled: the call was withdrawn before an answer",
+                self.body
+            );
+            runtime.spawn(async move {
+                let _ = bot.edit_message(message_id, &text).await;
+            });
+        }
     }
 }
 
@@ -947,6 +990,53 @@ mod tests {
             None,
             "forgotten"
         );
+    }
+
+    /// Audit 2026-12, Q3. A request dropped while it waits — the client
+    /// cancelled the call — forgets its buttons, a late press approves
+    /// nothing, and the message loses its buttons.
+    #[tokio::test]
+    async fn a_dropped_request_withdraws_its_buttons() {
+        let dir = tempfile::tempdir().unwrap();
+        let server = telegram(json!([])).await;
+        let bot = bot(&server, dir.path());
+        let t = TelegramApproval::new(bot.clone()).with_timeout(Some(30));
+        let waiter = tokio::spawn(async move { t.request(req()).await });
+        let approve = loop {
+            if let Some(token) = bot.pending_token(ApprovalDecision::Approved) {
+                break token;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        };
+        waiter.abort();
+        assert!(waiter.await.unwrap_err().is_cancelled());
+        assert_eq!(
+            bot.pending_token(ApprovalDecision::Approved),
+            None,
+            "forgotten"
+        );
+        bot.dispatch(serde_json::from_value(press(1, CHAT, 7, &approve)).unwrap())
+            .await;
+        assert!(bot.decided.lock().unwrap().is_empty(), "a late press");
+
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        let edit = loop {
+            let edits: Vec<String> = server
+                .received_requests()
+                .await
+                .unwrap()
+                .into_iter()
+                .filter(|r| r.url.path().ends_with("/editMessageText"))
+                .map(|r| String::from_utf8_lossy(&r.body).into_owned())
+                .collect();
+            if let Some(edit) = edits.into_iter().next() {
+                break edit;
+            }
+            assert!(tokio::time::Instant::now() < deadline, "no edit");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        };
+        assert!(edit.contains("Cancelled"), "{edit}");
+        assert!(edit.contains("\"inline_keyboard\":[]"), "{edit}");
     }
 
     #[tokio::test]
