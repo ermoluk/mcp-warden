@@ -179,24 +179,24 @@ Restart Claude Code and run `/mcp-warden:setup`. If you previously added the ser
 
 Other MCP clients: see [`docs/claude-code-setup.md`](docs/claude-code-setup.md) and [`docs/cursor-setup.md`](docs/cursor-setup.md) for manual setup.
 
-## What's new in v0.6.1
+## What's new in v0.6.2
 
-A security release from an audit of 0.6.0. Its theme was the environment an mcp-warden process starts in: it belongs to whoever starts the process, an agent included, and several security checks read it. Upgrade.
+A security release from an audit of 0.6.1. Its theme: an agent that can run mcp-warden's CLI also chooses how it runs — in a terminal it holds, on a config dir of its own, as a server of its own — and several decisions meant for you could be made by it. Upgrade.
 
-- **`mcp-warden run` ignores the caller's `PATH`, environment and working directory.** A wrapped server's command is found in its entry's own `path` (or a fixed default), the server starts with a cleared environment in your home directory, and the program the command resolves to is part of what you confirm. `PATH=./bin:$PATH mcp-warden run github` or `NODE_OPTIONS=…` can no longer hand the server's key to other code.
-- **Windows: the approval dialog is the system's own PowerShell,** found through the OS rather than `SystemRoot`, so no other program can answer your prompts.
-- **SFTP's protected locations** (`~/.ssh`, shell startup files, agent configs) follow your real home directory, not `$HOME`.
-- **Plain-http credentials never go through a proxy** (loopback `http://` presets, OAuth2 token endpoints, `doctor --deep`).
-- **`preset from-openapi` handles templated paths** (`/pets/{id}` becomes `/pets/[^/]+`), escapes everything else, and prints the allow-list it generated.
-- **Plus:** SQLite 3.54 (RUSTSEC-2026-0459) and readable `mcp-warden audit` output.
+- **Confirmations are yours again.** `preset confirm`, the first `run` of a wrapped server, `approval … auto --confirm-auto` and `unlock` never ask in the terminal (an agent can hold one), and `MCP_WARDEN_APPROVAL_TRANSPORT=tui` no longer replaces the macOS or Windows dialog.
+- **Telegram answers only once you confirm it.** Your `[approval.telegram]` settings count after `mcp-warden approval telegram-confirm`, asked through the desktop prompt; settings an agent wrote are ignored.
+- **The prompt shows all of what runs.** A call too long to show in full is refused before anyone is asked, instead of being cut off in the prompt.
+- **`mcp-warden lock` stops every server,** including one started on another config dir, and a confirmation holds only in the config dir it was made in.
+- **`doctor --deep` probes only what the server would serve:** an unconfirmed `auto` preset is not probed unasked.
+- **Plus:** secrets stay out of debug logs whatever `RUST_LOG` says; every approved call records its outcome; a cancelled call is dropped with its prompt; replacing or removing a stored key asks; `import` never overwrites one; the sftp prompt names the host; dependency updates.
 
 **After upgrading:**
 
-1. Each wrapped server asks for confirmation once more on its next launch, naming the program by its full path.
-2. If a wrapped server's command lives outside the default path (nvm, asdf, volta), add it again with `mcp-warden server add NAME --force --path "$PATH" --env VAR -- …`, or give the command as an absolute path. `mcp-warden doctor` names any server whose command it cannot find.
-3. `preset from-openapi --approval auto` now needs `--confirm-auto`.
+1. If you use Telegram approvals, run `mcp-warden approval telegram-confirm` once. Until then prompts go to the desktop.
+2. If your config dir is not the default one (a custom `MCP_WARDEN_CONFIG_DIR`, or `XDG_CONFIG_HOME` on Linux), run `mcp-warden preset confirm` for your `auto` presets there; wrapped servers ask once on their next launch.
+3. `approval_window_seconds` may be at most 86400 (24 hours).
 
-Every change, with the behaviour changes marked: [CHANGELOG.md](CHANGELOG.md). The audit: [`docs/security/security-audit-2026-11-09.md`](docs/security/security-audit-2026-11-09.md).
+Every change, with the behaviour changes marked: [CHANGELOG.md](CHANGELOG.md). The audit: [`docs/security/security-audit-2026-12-06.md`](docs/security/security-audit-2026-12-06.md).
 
 ## How it compares
 
