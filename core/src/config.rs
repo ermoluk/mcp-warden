@@ -104,9 +104,10 @@ pub struct Preset {
     pub allowed_methods: Vec<String>,
     pub approval: ApprovalPolicy,
     /// Cap (in seconds) for an approve-for-window option in approval
-    /// prompts. `None` (the default) means windowing is disabled for this
-    /// preset — every call requires a fresh prompt. Only meaningful when
-    /// `approval = "prompt"`; ignored for `auto` and `deny`.
+    /// prompts, at most `MAX_APPROVAL_WINDOW_SECONDS`. `None` (the default)
+    /// means windowing is disabled for this preset — every call requires a
+    /// fresh prompt. Only meaningful when `approval = "prompt"`; ignored for
+    /// `auto` and `deny`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub approval_window_seconds: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -509,6 +510,12 @@ fn is_loopback(host: &url::Host<&str>) -> bool {
     }
 }
 
+/// The longest approval window a preset may offer (`approval_window_seconds`,
+/// `mcp-warden approval <p> prompt --window N`): 24 hours. One
+/// approve-for-window answer covers every call of that kind until it ends,
+/// so windows are meant to be minutes; anything longer is refused.
+pub const MAX_APPROVAL_WINDOW_SECONDS: u64 = 24 * 60 * 60;
+
 impl Config {
     pub fn load_and_validate(path: &Path, kc: &dyn KeychainStore) -> Result<Self> {
         let raw = std::fs::read_to_string(path).map_err(WardenError::Io)?;
@@ -541,6 +548,15 @@ impl Config {
                 return Err(WardenError::Validation(format!(
                     "preset '{}': keychain entry '{secret}' is reserved for mcp-warden's own \
                      records and cannot be a preset's secret",
+                    p.name
+                )));
+            }
+            if let Some(n) = p.approval_window_seconds
+                && n > MAX_APPROVAL_WINDOW_SECONDS
+            {
+                return Err(WardenError::Validation(format!(
+                    "preset '{}': approval_window_seconds = {n} is longer than the maximum of \
+                     {MAX_APPROVAL_WINDOW_SECONDS} (24 hours)",
                     p.name
                 )));
             }
@@ -1386,6 +1402,38 @@ mod tests {
         kc.set("k", Secret::new("v".into())).unwrap();
         cfg.validate(&kc).unwrap();
         assert_eq!(cfg.preset[0].approval_window_seconds, Some(1800));
+    }
+
+    /// Audit 2026-12, X3: a window longer than the maximum is refused at
+    /// startup; the maximum itself is fine.
+    #[test]
+    fn approval_window_seconds_above_the_maximum_is_refused() {
+        let kc = InMemoryKeychain::new();
+        kc.set("k", Secret::new("v".into())).unwrap();
+        let with_window = |n: u64| -> Config {
+            toml::from_str(&format!(
+                r#"
+                [[preset]]
+                name = "windowed"
+                type = "http"
+                description = "x"
+                base_url = "https://api.example.com"
+                auth = {{ type = "bearer", secret = "k" }}
+                allowed_methods = ["GET"]
+                approval = "prompt"
+                approval_window_seconds = {n}
+                "#
+            ))
+            .unwrap()
+        };
+        with_window(MAX_APPROVAL_WINDOW_SECONDS)
+            .validate(&kc)
+            .unwrap();
+        for n in [MAX_APPROVAL_WINDOW_SECONDS + 1, i64::MAX as u64] {
+            let err = with_window(n).validate(&kc).unwrap_err().to_string();
+            assert!(err.contains("approval_window_seconds"), "{err}");
+            assert!(err.contains("86400"), "{err}");
+        }
     }
 
     #[test]

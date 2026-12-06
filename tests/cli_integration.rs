@@ -150,6 +150,30 @@ fn approval_command_sets_one_named_commands_policy() {
         .failure();
 }
 
+/// Audit 2026-12, X3: a window over the maximum (24 hours) is refused and
+/// the config is left as it was.
+#[test]
+fn approval_command_refuses_a_window_over_the_maximum() {
+    let tmp = tempfile::tempdir().unwrap();
+    seed_prompt_preset(tmp.path());
+    let before = fs::read_to_string(tmp.path().join("config.toml")).unwrap();
+    for window in ["86401", "9223372036854775807"] {
+        cmd()
+            .env("MCP_WARDEN_CONFIG_DIR", tmp.path())
+            .args(["approval", "github-read", "prompt", "--window", window])
+            .assert()
+            .failure()
+            .stderr(predicate::str::contains("maximum of 86400"));
+    }
+    let after = fs::read_to_string(tmp.path().join("config.toml")).unwrap();
+    assert_eq!(before, after);
+    cmd()
+        .env("MCP_WARDEN_CONFIG_DIR", tmp.path())
+        .args(["approval", "github-read", "prompt", "--window", "86400"])
+        .assert()
+        .success();
+}
+
 #[test]
 fn approval_command_window_zero_clears_field() {
     let tmp = tempfile::tempdir().unwrap();

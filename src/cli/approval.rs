@@ -1,7 +1,7 @@
 use crate::approval::telegram::{TelegramApproval, TelegramBot};
 use clap::Args;
 use mcp_warden_core::approval::{ApprovalDecision, ApprovalRequest, ApprovalTransport};
-use mcp_warden_core::config::{ApprovalPolicy, Config};
+use mcp_warden_core::config::{ApprovalPolicy, Config, MAX_APPROVAL_WINDOW_SECONDS};
 use mcp_warden_core::error::{Result, WardenError};
 use std::fs;
 use std::path::Path;
@@ -22,8 +22,9 @@ pub struct ApprovalArgs {
     /// When set to a positive value, the approval prompt offers an
     /// "Approve for N seconds" choice that suppresses re-prompting for
     /// subsequent calls to the same preset+action within the window.
-    /// `--window 0` removes any previously-configured window.
-    /// Has no effect when policy is `auto` or `deny`.
+    /// At most 86400 (24 hours). `--window 0` removes any
+    /// previously-configured window. Has no effect when policy is `auto` or
+    /// `deny`.
     #[arg(long)]
     pub window: Option<u64>,
     /// Set the policy of this named command (SSH presets) instead of the
@@ -51,6 +52,14 @@ pub fn run(args: ApprovalArgs, config_path: &Path) -> Result<()> {
         return Err(WardenError::Validation(
             "setting policy=auto requires --confirm-auto (spec §9.4)".into(),
         ));
+    }
+    if let Some(w) = args.window
+        && w > MAX_APPROVAL_WINDOW_SECONDS
+    {
+        return Err(WardenError::Validation(format!(
+            "--window {w} is longer than the maximum of {MAX_APPROVAL_WINDOW_SECONDS} seconds \
+             (24 hours)"
+        )));
     }
     let raw = fs::read_to_string(config_path).map_err(WardenError::Io)?;
     let mut cfg: Config = toml::from_str(&raw).map_err(|e| WardenError::Config(e.to_string()))?;

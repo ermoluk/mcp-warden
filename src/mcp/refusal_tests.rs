@@ -737,7 +737,6 @@ async fn audit_2026_12_q3_a_cancelled_call_does_not_run() {
 /// and building the prompt's "until …" time panics in chrono for a large
 /// one. The call must end with an answer, not a panic in its task.
 #[tokio::test]
-#[ignore = "audit 2026-12 X3: a huge approval window panics while the prompt is built"]
 async fn audit_2026_12_x3_a_huge_approval_window_does_not_panic() {
     let http = wiremock::MockServer::start().await;
     let presets: Vec<Preset> = toml::from_str::<mcp_warden_core::config::Config>(&format!(

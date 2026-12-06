@@ -468,8 +468,14 @@ impl ActionExecutor {
         summary: &str,
         offer_window: bool,
     ) -> Result<(ApprovalDecision, Option<Instant>)> {
+        // Config validation refuses a window over the maximum; a preset
+        // that skipped it is offered the maximum, so the button's length
+        // and its end time agree.
         let window_seconds = if offer_window {
-            preset.approval_window_seconds.filter(|n| *n > 0)
+            preset
+                .approval_window_seconds
+                .filter(|n| *n > 0)
+                .map(|n| n.min(mcp_warden_core::config::MAX_APPROVAL_WINDOW_SECONDS))
         } else {
             None
         };

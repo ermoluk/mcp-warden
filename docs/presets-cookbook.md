@@ -68,7 +68,9 @@ window proceed without re-prompting and are recorded with
 `decision = "windowed"` — `mcp-warden audit --decision windowed` lists them.
 Restart `mcp-warden mcp` to clear all active windows.
 
-Set or change the cap from the CLI:
+Set or change the cap from the CLI. It is at most 86400 seconds (24
+hours); a longer window is refused here and, in `config.toml`, when the
+server starts:
 
 ```bash
 mcp-warden approval linear-read prompt --window 600   # set 10 min
