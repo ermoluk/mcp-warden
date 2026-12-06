@@ -355,15 +355,23 @@ pub fn audit_text(db: &std::path::Path) -> String {
 }
 
 /// Collect what `tracing` writes while the returned guard lives, to check
-/// what would reach stderr.
+/// what would reach stderr: through the server's own filter
+/// (`logging::filter`), with the most `RUST_LOG` can ask for (`trace`).
 pub fn capture_logs() -> (CapturedLogs, tracing::subscriber::DefaultGuard) {
+    capture_logs_with("trace")
+}
+
+/// [`capture_logs`] with `rust_log` as the value of `RUST_LOG`.
+pub fn capture_logs_with(rust_log: &str) -> (CapturedLogs, tracing::subscriber::DefaultGuard) {
+    use tracing_subscriber::layer::{Layer, SubscriberExt};
     let logs = CapturedLogs::default();
     let writer = logs.clone();
-    let subscriber = tracing_subscriber::fmt()
-        .with_writer(move || writer.clone())
-        .with_max_level(tracing::Level::TRACE)
-        .with_ansi(false)
-        .finish();
+    let subscriber = tracing_subscriber::registry().with(
+        tracing_subscriber::fmt::layer()
+            .with_writer(move || writer.clone())
+            .with_ansi(false)
+            .with_filter(crate::logging::filter(rust_log)),
+    );
     (logs, tracing::subscriber::set_default(subscriber))
 }
 

@@ -416,11 +416,23 @@ async fn failing_upstreams_never_leak_query_oauth2_or_sigv4_secrets() {
 /// value revealed by `get_secret_for_env` must still never reach a log
 /// (invariant 1; T2).
 #[tokio::test]
-#[ignore = "audit 2026-12 X7: rmcp logs tool results at debug, get_secret_for_env's value included"]
 async fn audit_2026_12_x7_a_revealed_secret_never_reaches_the_log() {
+    reveal_through_rmcp_with_rust_log("trace").await;
+}
+
+/// X7 again, with `RUST_LOG` naming rmcp itself: a directive for one
+/// crate cannot lift the cap either.
+#[tokio::test]
+async fn audit_2026_12_x7_rust_log_naming_rmcp_does_not_lift_the_cap() {
+    reveal_through_rmcp_with_rust_log("rmcp=trace").await;
+}
+
+/// Reveal a secret through rmcp's service loop, logging as the server does
+/// with `rust_log` as `RUST_LOG`, and check the value is not in the log.
+async fn reveal_through_rmcp_with_rust_log(rust_log: &str) {
     use rmcp::ServiceExt;
     use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
-    let (logs, _guard) = capture_logs();
+    let (logs, _guard) = crate::testutil::capture_logs_with(rust_log);
     let presets = toml::from_str::<Config>(
         r#"
         [[preset]]

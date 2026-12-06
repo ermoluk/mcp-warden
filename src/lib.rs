@@ -12,6 +12,7 @@ pub mod approval;
 pub mod cli;
 pub mod executor;
 pub mod fsutil;
+pub mod logging;
 pub mod mcp;
 pub mod osenv;
 pub mod scan;

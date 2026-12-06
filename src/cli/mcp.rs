@@ -22,10 +22,7 @@ use std::sync::Arc;
 ///
 /// **stdout is the JSON-RPC channel**: every log call must go to stderr.
 pub async fn cmd(config_dir: &Path) -> Result<()> {
-    tracing_subscriber::fmt()
-        .with_writer(std::io::stderr)
-        .with_env_filter(tracing_subscriber::EnvFilter::from_default_env())
-        .init();
+    crate::logging::init_stderr();
 
     let config_path = config_dir.join("config.toml");
     let audit_path = config_dir.join("audit.db");
