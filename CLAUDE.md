@@ -164,8 +164,11 @@ implementations that talk to the outside world.
   `policy.rs` decides "would this call be allowed" for the tools and the
   `preset test` simulator alike, `auth.rs` / `oauth2.rs` carry HTTP
   credentials, `lock.rs` is the kill switch.
-- `src/osenv.rs` — the account's home directory and Windows system
-  directories from the OS, never from environment variables.
+- `src/osenv.rs` — the account's home directory, its own config dir (where
+  the kill switch also lives) and Windows system directories from the OS,
+  never from environment variables.
+- `src/logging.rs` — the stderr log filter: other crates are capped at
+  INFO whatever `RUST_LOG` says (they log payloads at debug).
 - `src/scan/` — `mcp-warden scan` (read-only plaintext-key finder; output
   never carries secret material).
 - `src/mcp/` — `rmcp` server wiring + tool definitions; `generated.rs`
