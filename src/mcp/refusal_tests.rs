@@ -568,3 +568,167 @@ async fn audit_2026_12_c3_the_sftp_prompt_names_the_host() {
         shown[0].summary
     );
 }
+
+/// Audit 2026-12, L2. `get_secret_for_env` is the one tool that hands the
+/// agent a raw secret, and its audit event ends at `approved`: the log
+/// never says whether the value was actually revealed.
+#[tokio::test]
+#[ignore = "audit 2026-12 L2: get_secret_for_env records no outcome"]
+async fn audit_2026_12_l2_a_revealed_secret_is_recorded_as_revealed() {
+    let mut h = Harness::wide_open().await;
+    let presets = h.server.presets.list().unwrap();
+    h.server = WardenServer::new(
+        Arc::new(FrozenSource::new(presets)),
+        h.server.executor.clone(),
+    )
+    .with_revealable(["web_tok".to_string()]);
+    h.server
+        .get_secret_for_env(Parameters(GetSecretForEnvArgs {
+            name: "web_tok".into(),
+        }))
+        .await
+        .unwrap();
+    let events = h.audit.recent(5).unwrap();
+    assert_eq!(events[0].decision, Some(AuditDecision::Approved));
+    assert!(events[0].outcome.is_some(), "{:?}", events[0]);
+}
+
+/// Audit 2026-12, L1. A call that fails after it was approved — here the
+/// keychain read, as when the user refuses the macOS keychain prompt or the
+/// secret was removed since startup — returns early with `?` and leaves an
+/// `approved` event with no outcome. Read later, the log cannot tell
+/// whether the action ran.
+#[tokio::test]
+#[ignore = "audit 2026-12 L1: approved calls that fail early record no outcome"]
+async fn audit_2026_12_l1_every_approved_call_records_an_outcome() {
+    let http = wiremock::MockServer::start().await;
+    let presets: Vec<Preset> = toml::from_str::<mcp_warden_core::config::Config>(&format!(
+        r#"
+        [[preset]]
+        name = "gone"
+        type = "http"
+        description = "its secret is not in the keychain"
+        base_url = "{}"
+        auth = {{ type = "bearer", secret = "removed_since_startup" }}
+        allowed_methods = ["GET"]
+        allowed_paths = ["/"]
+        approval = "prompt"
+        "#,
+        http.uri()
+    ))
+    .unwrap()
+    .preset;
+    let h = Harness::with_presets(presets, http, CountingListener::start());
+    let res = h
+        .server
+        .proxy_http(Parameters(ProxyHttpArgs {
+            preset_name: "gone".into(),
+            path: "/".into(),
+            method: "GET".into(),
+            body: None,
+            query: None,
+        }))
+        .await;
+    assert!(res.is_err());
+    let events = h.audit.recent(5).unwrap();
+    assert_eq!(events[0].decision, Some(AuditDecision::Approved));
+    assert!(events[0].outcome.is_some(), "{:?}", events[0]);
+}
+
+/// An approval transport that holds its answer until the test releases it.
+struct HeldApproval(tokio::sync::Semaphore);
+
+#[async_trait::async_trait]
+impl mcp_warden_core::approval::ApprovalTransport for HeldApproval {
+    async fn request(
+        &self,
+        _req: mcp_warden_core::approval::ApprovalRequest,
+    ) -> mcp_warden_core::error::Result<ApprovalDecision> {
+        let _ = self.0.acquire().await;
+        Ok(ApprovalDecision::Approved)
+    }
+}
+
+/// Audit 2026-12, Q3. The client cancels a call (`notifications/cancelled`)
+/// while its prompt is still open — the user switched tasks, the agent gave
+/// up. A late "Approve" must not run a request nobody is waiting for any
+/// more, and the audit log must still say how the call ended.
+#[tokio::test]
+#[ignore = "audit 2026-12 Q3: a cancelled call still runs after a late approval"]
+async fn audit_2026_12_q3_a_cancelled_call_does_not_run() {
+    use rmcp::ServiceExt;
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+    let http = wiremock::MockServer::start().await;
+    wiremock::Mock::given(wiremock::matchers::any())
+        .respond_with(wiremock::ResponseTemplate::new(200))
+        .mount(&http)
+        .await;
+    let presets: Vec<Preset> = toml::from_str::<mcp_warden_core::config::Config>(&format!(
+        r#"
+        [[preset]]
+        name = "web"
+        type = "http"
+        description = "web"
+        base_url = "{}"
+        auth = {{ type = "bearer", secret = "web_tok" }}
+        allowed_methods = ["POST"]
+        allowed_paths = ["/deploy"]
+        approval = "prompt"
+        "#,
+        http.uri()
+    ))
+    .unwrap()
+    .preset;
+    let dir = tempfile::tempdir().unwrap();
+    let held = Arc::new(HeldApproval(tokio::sync::Semaphore::new(0)));
+    let audit = Arc::new(LocalSqlite::open(&dir.path().join("audit.db")).unwrap());
+    let executor = Arc::new(ActionExecutor::new(
+        crate::testutil::CountingKeychain::with(SECRETS),
+        held.clone(),
+        None,
+        audit.clone(),
+    ));
+    let server = WardenServer::new(Arc::new(FrozenSource::new(presets)), executor);
+    let (client, server_io) = tokio::io::duplex(1 << 20);
+    let (server_read, server_write) = tokio::io::split(server_io);
+    tokio::spawn(async move {
+        if let Ok(running) = server.serve((server_read, server_write)).await {
+            let _ = running.waiting().await;
+        }
+    });
+    let (client_read, mut client_write) = tokio::io::split(client);
+    let mut lines = BufReader::new(client_read).lines();
+    let mut send = async |msg: Value| {
+        client_write
+            .write_all(format!("{msg}\n").as_bytes())
+            .await
+            .unwrap();
+    };
+    send(
+        json!({ "jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {
+        "protocolVersion": "2025-11-25", "capabilities": {},
+        "clientInfo": { "name": "q3", "version": "0" } } }),
+    )
+    .await;
+    let _ = lines.next_line().await.unwrap();
+    send(json!({ "jsonrpc": "2.0", "method": "notifications/initialized" })).await;
+    send(
+        json!({ "jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {
+        "name": "proxy_http",
+        "arguments": { "preset_name": "web", "path": "/deploy", "method": "POST" } } }),
+    )
+    .await;
+    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    send(
+        json!({ "jsonrpc": "2.0", "method": "notifications/cancelled",
+        "params": { "requestId": 2, "reason": "user stopped the agent" } }),
+    )
+    .await;
+    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    held.0.add_permits(1); // the late "Approve"
+    tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+    let ran = http.received_requests().await.unwrap_or_default().len();
+    let events = audit.recent(5).unwrap();
+    assert_eq!(ran, 0, "the cancelled call ran; audit: {events:?}");
+    assert!(events[0].outcome.is_some(), "{:?}", events[0]);
+}
