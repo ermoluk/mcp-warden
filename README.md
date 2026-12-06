@@ -7,6 +7,7 @@ The agent calls high-level tools (`proxy_http`); `mcp-warden` injects the secret
 [![ci](https://github.com/ermoluk/mcp-warden/actions/workflows/ci.yml/badge.svg)](https://github.com/ermoluk/mcp-warden/actions/workflows/ci.yml)
 [![crates.io](https://img.shields.io/crates/v/mcp-warden.svg)](https://crates.io/crates/mcp-warden)
 [![License: Apache-2.0](https://img.shields.io/badge/License-Apache_2.0-blue.svg)](https://opensource.org/licenses/Apache-2.0)
+[![ermoluk/mcp-warden MCP server](https://glama.ai/mcp/servers/ermoluk/mcp-warden/badges/score.svg)](https://glama.ai/mcp/servers/ermoluk/mcp-warden)
 
 ![mcp-warden demo: the agent calls the GitHub API through a preset without seeing the token, a prompt-injected DELETE is refused before any request is sent and lands in the audit log as refused, an SSH deploy runs after approval in Telegram, and `mcp-warden scan` finds a plaintext key in ~/.claude.json that `import` moves into the keychain](docs/demo.gif)
 
