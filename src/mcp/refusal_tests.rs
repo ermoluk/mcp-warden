@@ -732,3 +732,45 @@ async fn audit_2026_12_q3_a_cancelled_call_does_not_run() {
     assert_eq!(ran, 0, "the cancelled call ran; audit: {events:?}");
     assert!(events[0].outcome.is_some(), "{:?}", events[0]);
 }
+
+/// Audit 2026-12, X3. `approval_window_seconds` has no upper bound — in
+/// config.toml or through `mcp-warden approval <p> prompt --window N` —
+/// and building the prompt's "until …" time panics in chrono for a large
+/// one. The call must end with an answer, not a panic in its task.
+#[tokio::test]
+#[ignore = "audit 2026-12 X3: a huge approval window panics while the prompt is built"]
+async fn audit_2026_12_x3_a_huge_approval_window_does_not_panic() {
+    let http = wiremock::MockServer::start().await;
+    let presets: Vec<Preset> = toml::from_str::<mcp_warden_core::config::Config>(&format!(
+        r#"
+        [[preset]]
+        name = "web"
+        type = "http"
+        description = "web"
+        base_url = "{}"
+        auth = {{ type = "bearer", secret = "web_tok" }}
+        allowed_methods = ["GET"]
+        allowed_paths = ["/"]
+        approval = "prompt"
+        approval_window_seconds = 9223372036854775807
+        "#,
+        http.uri()
+    ))
+    .unwrap()
+    .preset;
+    let h = Harness::with_presets(presets, http, CountingListener::start());
+    let server = h.server.clone();
+    let call = tokio::spawn(async move {
+        let _ = server
+            .proxy_http(Parameters(ProxyHttpArgs {
+                preset_name: "web".into(),
+                path: "/".into(),
+                method: "GET".into(),
+                body: None,
+                query: None,
+            }))
+            .await;
+    })
+    .await;
+    assert!(call.is_ok(), "the call's task panicked: {call:?}");
+}
