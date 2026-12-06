@@ -1,5 +1,4 @@
 use crate::executor::ActionExecutor;
-use mcp_warden_core::audit::AuditOutcome;
 use mcp_warden_core::config::Preset;
 use mcp_warden_core::error::{Result, WardenError};
 use russh::client::{self, Handler};
@@ -323,7 +322,7 @@ pub async fn run(
         format!("{} (given as {local})", resolved.display())
     };
     let summary = super::summary::sftp(dir_str, preset.host.as_deref(), &remote, &shown);
-    let event_id = actx
+    let call = actx
         .authorise(preset, "sftp_transfer", &summary, false)
         .await?;
 
@@ -334,23 +333,13 @@ pub async fn run(
             .timeout_seconds
             .unwrap_or(super::limits::DEFAULT_SFTP_TIMEOUT_SECS),
     );
-    let bytes = tokio::time::timeout(
+    let transferred = tokio::time::timeout(
         timeout,
         transfer_inner(actx, preset, &direction, &remote, &local),
     )
     .await
-    .unwrap_or_else(|_| Err(WardenError::Executor("sftp timeout".into())))
-    .inspect_err(|e| {
-        let _ = actx.audit.record_outcome(
-            event_id,
-            AuditOutcome::Err {
-                message: e.to_string(),
-            },
-        );
-    })?;
-
-    actx.audit
-        .record_outcome(event_id, AuditOutcome::Ok { status: 200 })?;
+    .unwrap_or_else(|_| Err(WardenError::Executor("sftp timeout".into())));
+    let bytes = call.finish(transferred, |_| 200)?;
     Ok(SftpTransferResponse {
         bytes,
         direction: dir_str.into(),

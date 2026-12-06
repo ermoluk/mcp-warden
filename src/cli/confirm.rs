@@ -9,7 +9,6 @@
 //! and never in the terminal, where an agent can type the answer.
 
 use crate::executor::ActionExecutor;
-use mcp_warden_core::audit::AuditOutcome;
 use mcp_warden_core::audit::sqlite_sink::LocalSqlite;
 use mcp_warden_core::config::{ApprovalPolicy, Config, Preset, WrappedServer};
 use mcp_warden_core::error::{Result, WardenError};
@@ -41,17 +40,15 @@ pub fn executor(
 /// out or failed: no stamp, and the error says so.
 pub async fn confirm_preset(exec: &ActionExecutor, p: &Preset) -> Result<()> {
     let summary = format!("Confirm preset '{}': {}", p.name, describe(p));
-    let event = exec
+    let call = exec
         .authorise(&prompt_preset(), "confirm_preset", &summary, true)
         .await?;
-    stamp::record(
+    let stamped = stamp::record(
         exec.keychain.as_ref(),
         &stamp::preset_stamp_name(&p.name),
         &stamp::preset_fingerprint(p),
-    )?;
-    exec.audit
-        .record_outcome(event, AuditOutcome::Ok { status: 200 })?;
-    Ok(())
+    );
+    call.finish(stamped, |_| 200)
 }
 
 /// A wrapped server gets its keys only as the program a human confirmed:
@@ -89,13 +86,11 @@ pub async fn ensure_server_confirmed(
             .map(|p| format!(" — PATH {p}"))
             .unwrap_or_default()
     );
-    let event = exec
+    let call = exec
         .authorise(&prompt_preset(), "confirm_server", &summary, true)
         .await?;
-    stamp::record(exec.keychain.as_ref(), &entry, &fingerprint)?;
-    exec.audit
-        .record_outcome(event, AuditOutcome::Ok { status: 200 })?;
-    Ok(())
+    let stamped = stamp::record(exec.keychain.as_ref(), &entry, &fingerprint);
+    call.finish(stamped, |_| 200)
 }
 
 /// `mcp-warden preset confirm [NAME]...`: confirm the named presets, or

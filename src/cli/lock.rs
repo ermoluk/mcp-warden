@@ -1,7 +1,7 @@
 use crate::executor::ActionExecutor;
 use crate::executor::lock::{self, LockInfo};
 use chrono::SubsecRound;
-use mcp_warden_core::audit::{AuditDecision, AuditOutcome, AuditSink, sqlite_sink::LocalSqlite};
+use mcp_warden_core::audit::{AuditDecision, AuditSink, sqlite_sink::LocalSqlite};
 use mcp_warden_core::config::{Config, Preset};
 use mcp_warden_core::error::{Result, WardenError};
 use mcp_warden_core::keychain::KeychainStore;
@@ -86,13 +86,12 @@ pub async fn unlock(config_dir: &Path, exec: &ActionExecutor) -> Result<()> {
         return Ok(());
     };
     let summary = unlock_summary(&info);
-    let event_id = exec
+    let call = exec
         .authorise(&unlock_preset(), "unlock", &summary, true)
         .await
         .inspect_err(|_| eprintln!("Still locked."))?;
-    std::fs::remove_file(&path).map_err(WardenError::Io)?;
-    exec.audit
-        .record_outcome(event_id, AuditOutcome::Ok { status: 200 })?;
+    let removed = std::fs::remove_file(&path).map_err(WardenError::Io);
+    call.finish(removed, |_| 200)?;
     let _ = mcp_warden_core::audit::anchor::advance(
         exec.keychain.as_ref(),
         exec.audit.as_ref(),

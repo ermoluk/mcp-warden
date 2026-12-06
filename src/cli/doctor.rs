@@ -2,7 +2,6 @@ use crate::cli::preset::unrestricted_paths_warning;
 use crate::executor::ActionExecutor;
 use crate::executor::credential_echo::CredentialForms;
 use clap::Args;
-use mcp_warden_core::audit::AuditOutcome;
 use mcp_warden_core::audit::sqlite_sink::LocalSqlite;
 use mcp_warden_core::config::{ApprovalPolicy, Config, Preset, PresetType};
 use mcp_warden_core::error::Result;
@@ -267,8 +266,8 @@ async fn run_probes(
                     .check_lock(&p.name, "doctor_probe", &summary)
                     .await
                     .and(exec.authorise(p, "doctor_probe", &summary, false).await);
-                let event = match event {
-                    Ok(id) => id,
+                let call = match event {
+                    Ok(call) => call,
                     Err(e) => {
                         out.push(ProbeResult {
                             preset: p.name.clone(),
@@ -287,15 +286,14 @@ async fn run_probes(
                 let probe_client = if plain { &direct } else { &client };
                 let (status, detail) =
                     probe_http(p, kc, exec.state_dir.as_deref(), probe_client.as_ref()).await;
-                let _ = exec.audit.record_outcome(
-                    event,
-                    match status {
-                        ProbeStatus::Ok => AuditOutcome::Ok { status: 200 },
-                        _ => AuditOutcome::Err {
-                            message: detail.clone(),
-                        },
-                    },
-                );
+                match status {
+                    ProbeStatus::Ok => {
+                        let _ = call.ok(200);
+                    }
+                    _ => call.fail(&mcp_warden_core::error::WardenError::Executor(
+                        detail.clone(),
+                    )),
+                }
                 out.push(ProbeResult {
                     preset: p.name.clone(),
                     kind,

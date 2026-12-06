@@ -1,6 +1,5 @@
 use crate::executor::ActionExecutor;
 use crate::executor::credential_echo::CredentialForms;
-use mcp_warden_core::audit::AuditOutcome;
 use mcp_warden_core::config::{NamedQuery, Preset};
 use mcp_warden_core::error::{Result, WardenError};
 use serde::Serialize;
@@ -50,8 +49,21 @@ pub async fn run(
     let nq = super::policy::check_request(preset, &request)
         .and_then(|()| find_query(preset, &query_name, params.len()))
         .inspect_err(|e| actx.record_refused(&preset.name, "db_query", &summary, e))?;
-    let event_id = actx.authorise(preset, "db_query", &summary, false).await?;
+    let call = actx.authorise(preset, "db_query", &summary, false).await?;
+    // One place records how the call ended, whichever step it ended at.
+    let result = query_authorised(actx, preset, &nq, &params).await;
+    call.finish(result, |_| 200)
+}
 
+/// The authorised part of `db_query`: read the password (only now),
+/// connect, run the named query and scrub the password from rows and
+/// errors.
+async fn query_authorised(
+    actx: &ActionExecutor,
+    preset: &Preset,
+    nq: &NamedQuery,
+    params: &[Value],
+) -> Result<DbQueryResponse> {
     let password = actx
         .keychain
         .get(preset.secret.as_deref().unwrap_or(""))?
@@ -75,13 +87,13 @@ pub async fn run(
     let query = async {
         match preset.preset_type {
             mcp_warden_core::config::PresetType::Postgres => {
-                postgres::run(preset, &password, &nq, &params).await
+                postgres::run(preset, &password, nq, params).await
             }
             mcp_warden_core::config::PresetType::Mysql => {
-                mysql::run(preset, &password, &nq, &params).await
+                mysql::run(preset, &password, nq, params).await
             }
             mcp_warden_core::config::PresetType::Redis => {
-                redis::run(preset, &password, &nq, &params).await
+                redis::run(preset, &password, nq, params).await
             }
             _ => Err(WardenError::Validation("not a db preset".into())),
         }
@@ -105,22 +117,6 @@ pub async fn run(
         Err(e) => Err(forms.scrub_error(e)),
     };
     drop(forms);
-
-    match &result {
-        Ok(_) => {
-            let _ = actx
-                .audit
-                .record_outcome(event_id, AuditOutcome::Ok { status: 200 });
-        }
-        Err(e) => {
-            let _ = actx.audit.record_outcome(
-                event_id,
-                AuditOutcome::Err {
-                    message: e.to_string(),
-                },
-            );
-        }
-    };
     result
 }
 

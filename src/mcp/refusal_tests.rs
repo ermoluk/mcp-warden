@@ -633,7 +633,6 @@ async fn audit_2026_12_c3_the_sftp_prompt_names_the_host() {
 /// agent a raw secret, and its audit event ends at `approved`: the log
 /// never says whether the value was actually revealed.
 #[tokio::test]
-#[ignore = "audit 2026-12 L2: get_secret_for_env records no outcome"]
 async fn audit_2026_12_l2_a_revealed_secret_is_recorded_as_revealed() {
     let mut h = Harness::wide_open().await;
     let presets = h.server.presets.list().unwrap();
@@ -659,7 +658,6 @@ async fn audit_2026_12_l2_a_revealed_secret_is_recorded_as_revealed() {
 /// `approved` event with no outcome. Read later, the log cannot tell
 /// whether the action ran.
 #[tokio::test]
-#[ignore = "audit 2026-12 L1: approved calls that fail early record no outcome"]
 async fn audit_2026_12_l1_every_approved_call_records_an_outcome() {
     let http = wiremock::MockServer::start().await;
     let presets: Vec<Preset> = toml::from_str::<mcp_warden_core::config::Config>(&format!(
@@ -693,6 +691,111 @@ async fn audit_2026_12_l1_every_approved_call_records_an_outcome() {
     let events = h.audit.recent(5).unwrap();
     assert_eq!(events[0].decision, Some(AuditDecision::Approved));
     assert!(events[0].outcome.is_some(), "{:?}", events[0]);
+}
+
+/// L1 for every other tool that reads a secret after the approval: its
+/// approved event ends with the error the agent got, which names the
+/// secret and holds no value.
+#[tokio::test]
+async fn audit_2026_12_l1_every_tool_records_a_failed_secret_read() {
+    let tcp = CountingListener::start();
+    let presets: Vec<Preset> = toml::from_str::<mcp_warden_core::config::Config>(&format!(
+        r#"
+        [[preset]]
+        name = "box"
+        type = "ssh"
+        description = "its key is not in the keychain"
+        host = "127.0.0.1"
+        port = {port}
+        user = "u"
+        secret = "gone_key"
+        allowed_commands = ["uptime"]
+        allow_sftp = true
+        sftp_allowed_paths = ["/srv/app/"]
+        approval = "prompt"
+
+        [[preset.commands]]
+        name = "word"
+        description = "x"
+        template = "echo {{v}}"
+        params.v = {{ type = "string", pattern = "[a-z]+" }}
+
+        [[preset]]
+        name = "pg"
+        type = "postgres"
+        description = "its password is not in the keychain"
+        host = "127.0.0.1"
+        port = {port}
+        user = "u"
+        secret = "gone_pw"
+        database = "db"
+        approval = "prompt"
+
+        [[preset.queries]]
+        name = "one"
+        template = "select 1"
+        "#,
+        port = tcp.port,
+    ))
+    .unwrap()
+    .preset;
+    let h = Harness::with_presets(presets, wiremock::MockServer::start().await, tcp);
+    let server = WardenServer::new(
+        Arc::new(FrozenSource::new(h.server.presets.list().unwrap())),
+        h.server.executor.clone(),
+    )
+    .with_revealable(["gone_pw".to_string()]);
+    let errors = [
+        server
+            .ssh_exec(Parameters(SshExecArgs {
+                preset_name: "box".into(),
+                command: "uptime".into(),
+            }))
+            .await
+            .map(drop),
+        server
+            .ssh_run(Parameters(SshRunArgs {
+                preset_name: "box".into(),
+                command: "word".into(),
+                params: BTreeMap::from([("v".to_string(), json!("hi"))]),
+            }))
+            .await
+            .map(drop),
+        server
+            .sftp_transfer(Parameters(SftpTransferArgs {
+                preset_name: "box".into(),
+                direction: "get".into(),
+                remote: "/srv/app/x.txt".into(),
+                local: "/tmp/mcp-warden-audit-l1.txt".into(),
+            }))
+            .await
+            .map(drop),
+        server
+            .db_query(Parameters(DbQueryArgs {
+                preset_name: "pg".into(),
+                query_name: "one".into(),
+                params: vec![],
+            }))
+            .await
+            .map(drop),
+        server
+            .get_secret_for_env(Parameters(GetSecretForEnvArgs {
+                name: "gone_pw".into(),
+            }))
+            .await
+            .map(drop),
+    ];
+    assert!(errors.iter().all(Result::is_err), "{errors:?}");
+    assert_eq!(h.tcp.accepted(), 0, "nothing connected without its secret");
+    let events = h.audit.recent(10).unwrap();
+    assert_eq!(events.len(), errors.len());
+    for e in &events {
+        assert_eq!(e.decision, Some(AuditDecision::Approved), "{e:?}");
+        let Some(mcp_warden_core::audit::AuditOutcome::Err { message }) = &e.outcome else {
+            panic!("no error outcome: {e:?}");
+        };
+        assert!(message.contains("missing secret"), "{e:?}");
+    }
 }
 
 /// An approval transport that holds its answer until the test releases it.

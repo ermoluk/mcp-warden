@@ -314,7 +314,8 @@ impl WardenServer {
             );
             return Err(McpError::invalid_params(msg, None));
         }
-        self.executor
+        let call = self
+            .executor
             .authorise(
                 &virtual_preset,
                 "get_secret_for_env",
@@ -331,14 +332,29 @@ impl WardenServer {
                 }
                 other => McpError::internal_error(other.to_string(), None),
             })?;
-        let secret = self
-            .executor
-            .keychain
-            .get(&args.name)
-            .map_err(|e| McpError::internal_error(e.to_string(), None))?
-            .ok_or_else(|| {
-                McpError::invalid_params(format!("secret '{}' not found", args.name), None)
-            })?;
+        // The log says whether the value was handed over (audit 2026-12,
+        // L2) — never the value itself. The errors name the secret only.
+        let secret = match self.executor.keychain.get(&args.name) {
+            Ok(Some(secret)) => secret,
+            Ok(None) => {
+                call.fail(&mcp_warden_core::error::WardenError::MissingSecret {
+                    preset: virtual_preset.name.clone(),
+                    secret: args.name.clone(),
+                });
+                return Err(McpError::invalid_params(
+                    format!("secret '{}' not found", args.name),
+                    None,
+                ));
+            }
+            Err(e) => {
+                call.fail(&e);
+                return Err(McpError::internal_error(e.to_string(), None));
+            }
+        };
+        // Recorded before it is handed over: a reveal the log cannot hold
+        // is not made.
+        call.ok(200)
+            .map_err(|e| McpError::internal_error(e.to_string(), None))?;
         let value = secret.expose().to_string();
         Ok(Json(GetSecretForEnvResponse { value }))
     }
