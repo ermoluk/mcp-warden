@@ -90,6 +90,16 @@ skipped (an unanswered prompt stays a timeout), and with
 nothing is confirmed, and the lock stays. `doctor --deep --include-prompt`
 probes ask like tool calls.
 
+A confirmation holds only in the config dir it was made in, and the prompt
+names that dir. The same preset or wrapped server in another config dir — a
+copied or moved config, or one an agent pointed `MCP_WARDEN_CONFIG_DIR` at
+to start a server of its own — is not confirmed there: an `auto` preset runs
+as `prompt` and a wrapped server asks on its first launch, until you confirm
+it in that dir. Confirmations made by 0.6.1 or earlier, which name no dir,
+still count in your account's default config dir (worked out from the OS
+account, not from `HOME` or `XDG_CONFIG_HOME`) and nowhere else; if you keep
+your config elsewhere, run `mcp-warden preset confirm` there once.
+
 ## macOS dialog
 
 On macOS the `desktop` transport shows a native dialog through

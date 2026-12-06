@@ -26,9 +26,10 @@ pub enum PresetCmd {
     /// starts; `mcp-warden lock` stops running servers immediately.
     Revoke { name: String },
     /// Confirm `auto` presets through the approval prompt. An `auto` preset
-    /// runs without asking only in the exact form a human confirmed; any
-    /// edit to it voids the confirmation. Without names: every `auto`
-    /// preset not confirmed as it is now.
+    /// runs without asking only in the exact form a human confirmed, in the
+    /// config dir it was confirmed in; any edit to it voids the
+    /// confirmation. Without names: every `auto` preset not confirmed as it
+    /// is now in this config dir.
     Confirm { names: Vec<String> },
     /// Generate a preset from a built-in template for common APIs
     /// (github-read, notion-read, openai-chat, …). Use `--list` to see

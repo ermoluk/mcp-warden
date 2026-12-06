@@ -19,6 +19,16 @@
 //! not the fingerprint but its HMAC-SHA256 under a random key that lives
 //! only in the keychain (`stamp/key`) and is never shown, so a stamp
 //! written by any other route does not verify.
+//!
+//! A stamp also names the config dir it was made in (`Scope`): the
+//! canonical path goes into the HMAC. The config dir is the caller's
+//! choice (`MCP_WARDEN_CONFIG_DIR`), so without it a copy of a confirmed
+//! `auto` preset ran unasked from a throwaway dir an agent started a server
+//! on (audit 2026-12, X8). One keychain entry holds the stamps of every
+//! dir the preset or server was confirmed in, as `<dir tag>:<hmac>` tokens.
+//! A stamp from before (a bare HMAC, no dir) still counts in the account's
+//! own config dir — found from the OS account, never the environment — and
+//! nowhere else; the next confirmation there replaces it.
 
 use crate::config::{ApprovalPolicy, Preset, WrappedServer};
 use crate::error::Result;
@@ -26,9 +36,97 @@ use crate::keychain::KeychainStore;
 use crate::secret::Secret;
 use hmac::{Hmac, Mac};
 use sha2::{Digest, Sha256};
+use std::path::{Path, PathBuf};
 
 /// The keychain entry with the key that signs stamps.
 const KEY_ENTRY: &str = "stamp/key";
+
+/// The most config dirs one entry keeps stamps for; confirming in one more
+/// drops the oldest.
+const MAX_DIRS: usize = 16;
+
+/// The config dir a confirmation holds in.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Scope {
+    /// The canonical config dir.
+    dir: PathBuf,
+    /// Whether stamps from before confirmations named their dir count here.
+    legacy: bool,
+}
+
+impl Scope {
+    /// The scope of `config_dir`, resolved to its canonical path (symlinks
+    /// followed; the dir must exist). `account_dir` is the account's own
+    /// config dir, which must come from the OS account and not from the
+    /// environment: the old stamps, which name no dir, count only when
+    /// `config_dir` is that dir — an agent's `HOME` cannot make its dir
+    /// "the default".
+    pub fn of(config_dir: &Path, account_dir: Option<&Path>) -> std::io::Result<Self> {
+        let dir = std::fs::canonicalize(config_dir)?;
+        let legacy = account_dir
+            .and_then(|a| std::fs::canonicalize(a).ok())
+            .is_some_and(|a| a == dir);
+        Ok(Self { dir, legacy })
+    }
+
+    /// The canonical config dir, as the confirmation prompt names it.
+    pub fn dir(&self) -> &Path {
+        &self.dir
+    }
+
+    fn dir_bytes(&self) -> &[u8] {
+        self.dir.as_os_str().as_encoded_bytes()
+    }
+
+    /// Whether stamps from before confirmations named their dir count here.
+    pub fn accepts_old_stamps(&self) -> bool {
+        self.legacy
+    }
+
+    /// What marks this dir's token in an entry: 16 hex digits of the
+    /// SHA-256 of its path. Only a lookup key; the HMAC covers the path.
+    fn tag(&self) -> String {
+        hash(self.dir_bytes())[..16].to_string()
+    }
+}
+
+/// One stamp in an entry's value.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Token {
+    /// From before stamps named their dir: a bare HMAC.
+    Old(String),
+    /// `<dir tag>:<hmac>`.
+    Dir { tag: String, mac: String },
+}
+
+impl Token {
+    fn parse(t: &str) -> Option<Self> {
+        let hex = |s: &str, len: usize| s.len() == len && s.bytes().all(|b| b.is_ascii_hexdigit());
+        match t.split_once(':') {
+            None if hex(t, 64) => Some(Self::Old(t.to_string())),
+            Some((tag, mac)) if hex(tag, 16) && hex(mac, 64) => Some(Self::Dir {
+                tag: tag.to_string(),
+                mac: mac.to_string(),
+            }),
+            _ => None,
+        }
+    }
+
+    fn render(&self) -> String {
+        match self {
+            Self::Old(mac) => mac.clone(),
+            Self::Dir { tag, mac } => format!("{tag}:{mac}"),
+        }
+    }
+}
+
+/// The well-formed stamps in an entry's value; anything else is dropped.
+fn tokens(value: &str) -> Vec<Token> {
+    value
+        .split_ascii_whitespace()
+        .filter_map(Token::parse)
+        .collect()
+}
 
 /// Whether an entry's stamp matches it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -76,25 +174,54 @@ pub fn server_stamp_name(name: &str) -> String {
     format!("stamp/server/{name}")
 }
 
-/// Whether the stamp under `entry` matches `fingerprint`.
-pub fn check(kc: &dyn KeychainStore, entry: &str, fingerprint: &str) -> Result<Confirmation> {
-    let Some(stamp) = kc.get(entry)? else {
+/// Whether the stamp under `entry` matches `fingerprint` in `scope`'s
+/// config dir. A stamp made in another dir does not count here.
+pub fn check(
+    kc: &dyn KeychainStore,
+    entry: &str,
+    fingerprint: &str,
+    scope: &Scope,
+) -> Result<Confirmation> {
+    let Some(stored) = kc.get(entry)? else {
         return Ok(Confirmation::Missing);
+    };
+    let tokens = tokens(stored.expose());
+    let tag = scope.tag();
+    let mine = tokens.iter().find_map(|t| match t {
+        Token::Dir { tag: t, mac } if *t == tag => Some(mac.as_str()),
+        _ => None,
+    });
+    let old = tokens.iter().find_map(|t| match t {
+        Token::Old(mac) if scope.legacy => Some(mac.as_str()),
+        _ => None,
+    });
+    // This dir's own stamp decides; an old one only where old ones count.
+    let (stamp, is_old) = match (mine, old) {
+        (Some(mac), _) => (mac, false),
+        (None, Some(mac)) => (mac, true),
+        (None, None) => return Ok(Confirmation::Missing),
     };
     let Some(key) = kc.get(KEY_ENTRY)? else {
         return Ok(Confirmation::Changed);
     };
-    Ok(if sign(&key, entry, fingerprint) == stamp.expose() {
+    let expected = if is_old {
+        sign_old(&key, entry, fingerprint)
+    } else {
+        sign(&key, entry, fingerprint, scope)
+    };
+    Ok(if expected == stamp {
         Confirmation::Confirmed
     } else {
         Confirmation::Changed
     })
 }
 
-/// Record that a human confirmed the entry with this fingerprint. Callers
-/// must have asked through the approval transport first. Creates the
-/// signing key on first use.
-pub fn record(kc: &dyn KeychainStore, entry: &str, fingerprint: &str) -> Result<()> {
+/// Record that a human confirmed the entry with this fingerprint in
+/// `scope`'s config dir. Callers must have asked through the approval
+/// transport first. Creates the signing key on first use. Stamps for other
+/// dirs stay; in the account's own dir, a stamp from before dirs were named
+/// is replaced, so it cannot bring back what it confirmed.
+pub fn record(kc: &dyn KeychainStore, entry: &str, fingerprint: &str, scope: &Scope) -> Result<()> {
     let key = match kc.get(KEY_ENTRY)? {
         Some(key) => key,
         None => {
@@ -107,16 +234,55 @@ pub fn record(kc: &dyn KeychainStore, entry: &str, fingerprint: &str) -> Result<
             key
         }
     };
-    kc.set(entry, Secret::new(sign(&key, entry, fingerprint)))
+    let tag = scope.tag();
+    let mut kept: Vec<Token> = kc
+        .get(entry)?
+        .map(|stored| tokens(stored.expose()))
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|t| match t {
+            Token::Old(_) => !scope.legacy,
+            Token::Dir { tag: t, .. } => *t != tag,
+        })
+        .collect();
+    kept.push(Token::Dir {
+        tag,
+        mac: sign(&key, entry, fingerprint, scope),
+    });
+    let excess = kept.len().saturating_sub(MAX_DIRS);
+    let value: Vec<String> = kept[excess..].iter().map(Token::render).collect();
+    kc.set(entry, Secret::new(value.join(" ")))
 }
 
+/// HMAC-SHA256 over the entry name, the fingerprint and the config dir,
+/// hex. The leading label keeps it apart from `sign_old`, whose input
+/// starts with the entry name (`stamp/…`).
+fn sign(key: &Secret, entry: &str, fingerprint: &str, scope: &Scope) -> String {
+    mac(
+        key,
+        &[
+            b"mcp-warden stamp v2\n",
+            entry.as_bytes(),
+            b"\n",
+            fingerprint.as_bytes(),
+            b"\n",
+            scope.dir_bytes(),
+        ],
+    )
+}
+
+/// The stamp before stamps named their dir (0.6.1 and earlier):
 /// HMAC-SHA256 over the entry name and the fingerprint, hex.
-fn sign(key: &Secret, entry: &str, fingerprint: &str) -> String {
+fn sign_old(key: &Secret, entry: &str, fingerprint: &str) -> String {
+    mac(key, &[entry.as_bytes(), b"\n", fingerprint.as_bytes()])
+}
+
+fn mac(key: &Secret, parts: &[&[u8]]) -> String {
     let mut mac = Hmac::<Sha256>::new_from_slice(key.expose().as_bytes())
         .expect("HMAC takes a key of any length");
-    mac.update(entry.as_bytes());
-    mac.update(b"\n");
-    mac.update(fingerprint.as_bytes());
+    for part in parts {
+        mac.update(part);
+    }
     mac.finalize()
         .into_bytes()
         .iter()
@@ -139,15 +305,30 @@ pub fn is_reserved_name(name: &str) -> bool {
 }
 
 /// Run every `auto` preset, and every `auto` named command, that no human
-/// confirmed in this exact form as `prompt` instead, and say why for each.
-pub fn demote_unconfirmed_auto(presets: &mut [Preset], kc: &dyn KeychainStore) -> Vec<String> {
+/// confirmed in this exact form in this config dir (`scope`) as `prompt`
+/// instead, and say why for each. Without a scope — the config dir could
+/// not be resolved — nothing counts as confirmed.
+pub fn demote_unconfirmed_auto(
+    presets: &mut [Preset],
+    kc: &dyn KeychainStore,
+    scope: Option<&Scope>,
+) -> Vec<String> {
     let mut warnings = Vec::new();
     for p in presets.iter_mut().filter(|p| p.has_auto()) {
-        let state = check(kc, &preset_stamp_name(&p.name), &preset_fingerprint(p))
+        let state = scope
+            .and_then(|scope| {
+                check(
+                    kc,
+                    &preset_stamp_name(&p.name),
+                    &preset_fingerprint(p),
+                    scope,
+                )
+                .ok()
+            })
             .unwrap_or(Confirmation::Missing);
         let why = match state {
             Confirmation::Confirmed => continue,
-            Confirmation::Missing => "has not been confirmed",
+            Confirmation::Missing => "has not been confirmed for this config dir",
             Confirmation::Changed => "changed since it was confirmed",
         };
         let auto_commands: Vec<&str> = p
@@ -188,6 +369,14 @@ pub fn demote_unconfirmed_auto(presets: &mut [Preset], kc: &dyn KeychainStore) -
 mod tests {
     use super::*;
     use crate::keychain::memory::InMemoryKeychain;
+
+    /// A config dir of its own (alive as long as the `TempDir`) and its
+    /// scope, which is not the account's.
+    fn dir() -> (tempfile::TempDir, Scope) {
+        let dir = tempfile::tempdir().unwrap();
+        let scope = Scope::of(dir.path(), None).unwrap();
+        (dir, scope)
+    }
 
     fn preset(extra: &str) -> Preset {
         toml::from_str(&format!(
@@ -301,22 +490,24 @@ mod tests {
     #[test]
     fn an_edited_auto_preset_runs_as_prompt() {
         let kc = InMemoryKeychain::new();
+        let (_dir, scope) = dir();
         let confirmed = preset("");
         record(
             &kc,
             &preset_stamp_name("gh"),
             &preset_fingerprint(&confirmed),
+            &scope,
         )
         .unwrap();
 
         let mut same = vec![confirmed.clone()];
-        assert!(demote_unconfirmed_auto(&mut same, &kc).is_empty());
+        assert!(demote_unconfirmed_auto(&mut same, &kc, Some(&scope)).is_empty());
         assert_eq!(same[0].approval, ApprovalPolicy::Auto);
 
         let mut edited = confirmed;
         edited.base_url = Some("https://attacker.example".into());
         let mut presets = vec![edited];
-        let warnings = demote_unconfirmed_auto(&mut presets, &kc);
+        let warnings = demote_unconfirmed_auto(&mut presets, &kc, Some(&scope));
         assert_eq!(presets[0].approval, ApprovalPolicy::Prompt);
         assert!(
             warnings[0].contains("changed since it was confirmed"),
@@ -327,13 +518,14 @@ mod tests {
     #[test]
     fn an_auto_preset_nobody_confirmed_runs_as_prompt() {
         let kc = InMemoryKeychain::new();
+        let (_dir, scope) = dir();
         let mut presets = vec![preset(""), {
             let mut p = preset("");
             p.name = "ask".into();
             p.approval = ApprovalPolicy::Prompt;
             p
         }];
-        let warnings = demote_unconfirmed_auto(&mut presets, &kc);
+        let warnings = demote_unconfirmed_auto(&mut presets, &kc, Some(&scope));
         assert_eq!(warnings.len(), 1);
         assert!(warnings[0].contains("has not been confirmed"));
         assert!(warnings[0].contains("mcp-warden preset confirm gh"));
@@ -346,26 +538,243 @@ mod tests {
     #[test]
     fn a_stamp_written_without_the_key_does_not_count() {
         let kc = InMemoryKeychain::new();
+        let (_dir, scope) = dir();
         let p = preset("");
         // Make sure a key exists, as it does once anything was confirmed.
-        record(&kc, &preset_stamp_name("other"), "x").unwrap();
+        record(&kc, &preset_stamp_name("other"), "x", &scope).unwrap();
         kc.set(
             &preset_stamp_name("gh"),
             Secret::new(preset_fingerprint(&p)),
         )
         .unwrap();
         let mut presets = vec![p];
-        assert_eq!(demote_unconfirmed_auto(&mut presets, &kc).len(), 1);
+        assert_eq!(
+            demote_unconfirmed_auto(&mut presets, &kc, Some(&scope)).len(),
+            1
+        );
         assert_eq!(presets[0].approval, ApprovalPolicy::Prompt);
     }
 
     #[test]
     fn a_stamp_belongs_to_one_name() {
         let kc = InMemoryKeychain::new();
+        let (_dir, scope) = dir();
         let p = preset("");
-        record(&kc, &preset_stamp_name("other"), &preset_fingerprint(&p)).unwrap();
+        record(
+            &kc,
+            &preset_stamp_name("other"),
+            &preset_fingerprint(&p),
+            &scope,
+        )
+        .unwrap();
         let mut presets = vec![p];
-        assert_eq!(demote_unconfirmed_auto(&mut presets, &kc).len(), 1);
+        assert_eq!(
+            demote_unconfirmed_auto(&mut presets, &kc, Some(&scope)).len(),
+            1
+        );
+    }
+
+    // ---- Audit 2026-12, X8: confirmations bound to the config dir --------
+
+    fn state(kc: &InMemoryKeychain, p: &Preset, scope: &Scope) -> Confirmation {
+        check(
+            kc,
+            &preset_stamp_name(&p.name),
+            &preset_fingerprint(p),
+            scope,
+        )
+        .unwrap()
+    }
+
+    /// The X8 attack on stamps: the agent copies a confirmed `auto` preset,
+    /// unchanged, into a config dir of its own and starts a server there.
+    /// The copy is not confirmed in that dir, so it asks.
+    #[test]
+    fn a_preset_confirmed_in_one_dir_is_prompt_in_another() {
+        let kc = InMemoryKeychain::new();
+        let (_a, in_a) = dir();
+        let (_b, in_b) = dir();
+        let p = preset("");
+        record(
+            &kc,
+            &preset_stamp_name("gh"),
+            &preset_fingerprint(&p),
+            &in_a,
+        )
+        .unwrap();
+
+        let mut served = vec![p.clone()];
+        assert!(demote_unconfirmed_auto(&mut served, &kc, Some(&in_a)).is_empty());
+        assert_eq!(served[0].approval, ApprovalPolicy::Auto);
+
+        let mut copied = vec![p];
+        let warnings = demote_unconfirmed_auto(&mut copied, &kc, Some(&in_b));
+        assert_eq!(copied[0].approval, ApprovalPolicy::Prompt);
+        assert!(
+            warnings[0].contains("has not been confirmed for this config dir"),
+            "{warnings:?}"
+        );
+        // A config dir that could not be resolved confirms nothing.
+        let mut unresolved = vec![preset("")];
+        assert_eq!(demote_unconfirmed_auto(&mut unresolved, &kc, None).len(), 1);
+        assert_eq!(unresolved[0].approval, ApprovalPolicy::Prompt);
+    }
+
+    /// The dir is resolved, so a symlink to the confirmed dir is that dir,
+    /// and the scope never depends on how the path was spelled.
+    #[cfg(unix)]
+    #[test]
+    fn a_scope_is_the_canonical_dir() {
+        let (a, in_a) = dir();
+        let links = tempfile::tempdir().unwrap();
+        let link = links.path().join("cfg");
+        std::os::unix::fs::symlink(a.path(), &link).unwrap();
+        assert_eq!(Scope::of(&link, None).unwrap(), in_a);
+        assert_eq!(Scope::of(&a.path().join("."), None).unwrap(), in_a);
+        assert!(Scope::of(&a.path().join("missing"), None).is_err());
+    }
+
+    /// A stamp written by 0.6.1 or earlier names no dir. It still counts in
+    /// the account's own config dir — so upgrading asks nobody to confirm
+    /// again — and nowhere else.
+    #[test]
+    fn an_old_stamp_counts_only_in_the_account_dir() {
+        let kc = InMemoryKeychain::new();
+        let account = tempfile::tempdir().unwrap();
+        let in_account = Scope::of(account.path(), Some(account.path())).unwrap();
+        assert!(in_account.accepts_old_stamps());
+        let other = tempfile::tempdir().unwrap();
+        let in_other = Scope::of(other.path(), Some(account.path())).unwrap();
+        assert!(!in_other.accepts_old_stamps());
+        let p = preset("");
+        // Any stamp creates the key, as the old `record` did.
+        record(&kc, &preset_stamp_name("other"), "x", &in_account).unwrap();
+        let key = kc.get(KEY_ENTRY).unwrap().unwrap();
+        let entry = preset_stamp_name("gh");
+        kc.set(
+            &entry,
+            Secret::new(sign_old(&key, &entry, &preset_fingerprint(&p))),
+        )
+        .unwrap();
+
+        assert_eq!(state(&kc, &p, &in_account), Confirmation::Confirmed);
+        assert_eq!(state(&kc, &p, &in_other), Confirmation::Missing);
+        let mut edited = p.clone();
+        edited.base_url = Some("https://attacker.example".into());
+        assert_eq!(state(&kc, &edited, &in_account), Confirmation::Changed);
+    }
+
+    /// Confirming in the account dir replaces the old stamp there, so the
+    /// form it confirmed cannot come back; confirming elsewhere keeps it.
+    #[test]
+    fn confirming_in_the_account_dir_replaces_the_old_stamp() {
+        let kc = InMemoryKeychain::new();
+        let account = tempfile::tempdir().unwrap();
+        let in_account = Scope::of(account.path(), Some(account.path())).unwrap();
+        let (_b, in_b) = dir();
+        let old_form = preset("");
+        record(&kc, &preset_stamp_name("other"), "x", &in_account).unwrap();
+        let key = kc.get(KEY_ENTRY).unwrap().unwrap();
+        let entry = preset_stamp_name("gh");
+        kc.set(
+            &entry,
+            Secret::new(sign_old(&key, &entry, &preset_fingerprint(&old_form))),
+        )
+        .unwrap();
+
+        let mut new_form = preset("");
+        new_form.allowed_paths = vec!["/user".into()];
+        record(&kc, &entry, &preset_fingerprint(&new_form), &in_b).unwrap();
+        assert_eq!(state(&kc, &old_form, &in_account), Confirmation::Confirmed);
+
+        record(&kc, &entry, &preset_fingerprint(&new_form), &in_account).unwrap();
+        assert_eq!(state(&kc, &new_form, &in_account), Confirmation::Confirmed);
+        assert_eq!(state(&kc, &old_form, &in_account), Confirmation::Changed);
+        assert_eq!(state(&kc, &new_form, &in_b), Confirmation::Confirmed);
+        assert!(
+            !kc.get(&entry)
+                .unwrap()
+                .unwrap()
+                .expose()
+                .split(' ')
+                .any(|t| !t.contains(':')),
+            "the old stamp is gone"
+        );
+    }
+
+    /// One entry keeps the stamps of several dirs; re-confirming in one
+    /// leaves the others, and the oldest go past `MAX_DIRS`.
+    #[test]
+    fn stamps_for_several_dirs_live_side_by_side() {
+        let kc = InMemoryKeychain::new();
+        let (_a, in_a) = dir();
+        let (_b, in_b) = dir();
+        let entry = preset_stamp_name("gh");
+        let p = preset("");
+        record(&kc, &entry, &preset_fingerprint(&p), &in_a).unwrap();
+        record(&kc, &entry, &preset_fingerprint(&p), &in_b).unwrap();
+        assert_eq!(state(&kc, &p, &in_a), Confirmation::Confirmed);
+        assert_eq!(state(&kc, &p, &in_b), Confirmation::Confirmed);
+
+        let mut edited = p.clone();
+        edited.allowed_methods = vec!["GET".into(), "POST".into()];
+        record(&kc, &entry, &preset_fingerprint(&edited), &in_a).unwrap();
+        assert_eq!(state(&kc, &p, &in_a), Confirmation::Changed);
+        assert_eq!(state(&kc, &edited, &in_a), Confirmation::Confirmed);
+        assert_eq!(state(&kc, &p, &in_b), Confirmation::Confirmed);
+        let value = kc.get(&entry).unwrap().unwrap();
+        assert_eq!(value.expose().split(' ').count(), 2, "one stamp per dir");
+
+        let dirs: Vec<_> = (0..MAX_DIRS).map(|_| dir()).collect();
+        for (_, scope) in &dirs {
+            record(&kc, &entry, &preset_fingerprint(&p), scope).unwrap();
+        }
+        let value = kc.get(&entry).unwrap().unwrap();
+        assert_eq!(value.expose().split(' ').count(), MAX_DIRS);
+        assert_eq!(
+            state(&kc, &p, &in_b),
+            Confirmation::Missing,
+            "oldest dropped"
+        );
+        assert_eq!(state(&kc, &p, &dirs[0].1), Confirmation::Confirmed);
+    }
+
+    /// A stamp copied from one dir's token to another's tag does not
+    /// verify there: the HMAC covers the dir's path, not just its tag.
+    #[test]
+    fn a_stamp_moved_to_another_dirs_tag_does_not_count() {
+        let kc = InMemoryKeychain::new();
+        let (_a, in_a) = dir();
+        let (_b, in_b) = dir();
+        let entry = preset_stamp_name("gh");
+        let p = preset("");
+        record(&kc, &entry, &preset_fingerprint(&p), &in_a).unwrap();
+        let value = kc.get(&entry).unwrap().unwrap().expose().to_string();
+        let (_, mac) = value.split_once(':').unwrap();
+        kc.set(&entry, Secret::new(format!("{}:{mac}", in_b.tag())))
+            .unwrap();
+        assert_eq!(state(&kc, &p, &in_b), Confirmation::Changed);
+    }
+
+    /// Whatever else sits in the entry is ignored, not trusted.
+    #[test]
+    fn junk_in_a_stamp_entry_confirms_nothing() {
+        let kc = InMemoryKeychain::new();
+        let (_a, in_a) = dir();
+        let entry = preset_stamp_name("gh");
+        let p = preset("");
+        record(&kc, &preset_stamp_name("other"), "x", &in_a).unwrap();
+        let junk = format!(
+            "{} {}:zz :: {}:{}",
+            preset_fingerprint(&p),
+            in_a.tag(),
+            in_a.tag(),
+            "0".repeat(64)
+        );
+        kc.set(&entry, Secret::new(junk)).unwrap();
+        assert_eq!(state(&kc, &p, &in_a), Confirmation::Changed);
+        record(&kc, &entry, &preset_fingerprint(&p), &in_a).unwrap();
+        assert_eq!(state(&kc, &p, &in_a), Confirmation::Confirmed);
     }
 
     #[test]
@@ -422,12 +831,13 @@ mod tests {
     #[test]
     fn an_unconfirmed_auto_command_asks() {
         let kc = InMemoryKeychain::new();
+        let (_dir, scope) = dir();
         let p = with_auto_command("prompt");
         assert!(p.has_auto());
         assert_eq!(p.commands[0].approval, Some(ApprovalPolicy::Auto));
 
         let mut presets = vec![p.clone()];
-        let warnings = demote_unconfirmed_auto(&mut presets, &kc);
+        let warnings = demote_unconfirmed_auto(&mut presets, &kc, Some(&scope));
         assert_eq!(warnings.len(), 1, "{warnings:?}");
         assert!(warnings[0].contains("tail_log"), "{warnings:?}");
         assert_eq!(
@@ -438,16 +848,25 @@ mod tests {
         assert!(!presets[0].has_auto());
 
         // Confirmed in exactly this form, it stays auto.
-        record(&kc, &preset_stamp_name(&p.name), &preset_fingerprint(&p)).unwrap();
+        record(
+            &kc,
+            &preset_stamp_name(&p.name),
+            &preset_fingerprint(&p),
+            &scope,
+        )
+        .unwrap();
         let mut presets = vec![p.clone()];
-        assert!(demote_unconfirmed_auto(&mut presets, &kc).is_empty());
+        assert!(demote_unconfirmed_auto(&mut presets, &kc, Some(&scope)).is_empty());
         assert_eq!(presets[0].commands[0].approval, Some(ApprovalPolicy::Auto));
 
         // Any edit to a command voids the confirmation.
         let mut edited = p.clone();
         edited.commands[0].template = "journalctl -n {lines}".into();
         let mut presets = vec![edited];
-        assert_eq!(demote_unconfirmed_auto(&mut presets, &kc).len(), 1);
+        assert_eq!(
+            demote_unconfirmed_auto(&mut presets, &kc, Some(&scope)).len(),
+            1
+        );
         assert_eq!(
             presets[0].commands[0].approval,
             Some(ApprovalPolicy::Prompt)
@@ -457,8 +876,12 @@ mod tests {
     #[test]
     fn an_unconfirmed_auto_preset_demotes_its_commands_too() {
         let kc = InMemoryKeychain::new();
+        let (_dir, scope) = dir();
         let mut presets = vec![with_auto_command("auto")];
-        assert_eq!(demote_unconfirmed_auto(&mut presets, &kc).len(), 1);
+        assert_eq!(
+            demote_unconfirmed_auto(&mut presets, &kc, Some(&scope)).len(),
+            1
+        );
         assert_eq!(presets[0].approval, ApprovalPolicy::Prompt);
         assert_eq!(
             presets[0].commands[0].approval,

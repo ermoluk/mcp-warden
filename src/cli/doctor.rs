@@ -70,6 +70,8 @@ pub async fn run(
         .collect();
     println!("secrets:    {} stored", names.len());
     let lock_paths = crate::executor::lock::paths(config_dir, account_dir);
+    // Confirmations hold in the config dir they were made in (X8).
+    let scope = mcp_warden_core::stamp::Scope::of(config_dir, account_dir).ok();
     match crate::executor::lock::read_any(&lock_paths) {
         Some(info) => println!(
             "lock:       LOCKED — {} (`mcp-warden unlock`)",
@@ -96,7 +98,7 @@ pub async fn run(
                 for w in cfg.preset.iter().filter_map(unrestricted_paths_warning) {
                     println!("warning:    {w}");
                 }
-                for w in access_warnings(&cfg, kc, chrono::Utc::now()) {
+                for w in access_warnings(&cfg, kc, chrono::Utc::now(), scope.as_ref()) {
                     println!("warning:    {w}");
                 }
                 for w in cfg.preset.iter().flat_map(pattern_warnings) {
@@ -143,7 +145,7 @@ pub async fn run(
             )
             .with_lock(lock_paths)
             .with_state_dir(config_dir.to_path_buf());
-            let results = run_probes(&cfg, kc, &args, &exec).await;
+            let results = run_probes(&cfg, kc, &args, &exec, scope.as_ref()).await;
             match args.format.as_str() {
                 "json" => {
                     println!("{}", serde_json::to_string_pretty(&results).unwrap());
@@ -196,6 +198,7 @@ async fn run_probes(
     kc: &dyn KeychainStore,
     args: &DoctorArgs,
     exec: &ActionExecutor,
+    scope: Option<&mcp_warden_core::stamp::Scope>,
 ) -> Vec<ProbeResult> {
     let mut out = Vec::with_capacity(cfg.preset.len());
     // Never follow redirects with credentials attached, and never send a
@@ -210,11 +213,12 @@ async fn run_probes(
     let (client, direct) = (build(false), build(true));
 
     // Probe exactly what the MCP server would serve: an `auto` preset that
-    // no human confirmed in its current form runs as `prompt`. The config
-    // may be one the agent wrote (`MCP_WARDEN_CONFIG_DIR`), naming any
-    // keychain entry and pointing it at any host.
+    // no human confirmed in its current form in this config dir runs as
+    // `prompt`. The config may be one the agent wrote
+    // (`MCP_WARDEN_CONFIG_DIR`), naming any keychain entry and pointing it
+    // at any host.
     let mut presets = cfg.preset.clone();
-    mcp_warden_core::stamp::demote_unconfirmed_auto(&mut presets, kc);
+    mcp_warden_core::stamp::demote_unconfirmed_auto(&mut presets, kc, scope);
 
     for (p, configured) in presets.iter().zip(&cfg.preset) {
         let kind = match p.preset_type {
@@ -741,14 +745,16 @@ fn access_warnings(
     cfg: &Config,
     kc: &dyn KeychainStore,
     now: chrono::DateTime<chrono::Utc>,
+    scope: Option<&mcp_warden_core::stamp::Scope>,
 ) -> Vec<String> {
     let mut out = Vec::new();
-    // `auto` holds only where a human confirmed the preset as it is now;
-    // the MCP server runs the others as `prompt`.
+    // `auto` holds only where a human confirmed the preset as it is now,
+    // in this config dir; the MCP server runs the others as `prompt`.
     let mut served = cfg.preset.clone();
     out.extend(mcp_warden_core::stamp::demote_unconfirmed_auto(
         &mut served,
         kc,
+        scope,
     ));
     for s in &cfg.server {
         let program = match crate::cli::run::program(s) {
@@ -758,16 +764,19 @@ fn access_warnings(
                 continue;
             }
         };
-        let confirmed = mcp_warden_core::stamp::check(
-            kc,
-            &mcp_warden_core::stamp::server_stamp_name(&s.name),
-            &mcp_warden_core::stamp::server_fingerprint(s, &program),
-        )
-        .is_ok_and(|c| c == mcp_warden_core::stamp::Confirmation::Confirmed);
+        let confirmed = scope.is_some_and(|scope| {
+            mcp_warden_core::stamp::check(
+                kc,
+                &mcp_warden_core::stamp::server_stamp_name(&s.name),
+                &mcp_warden_core::stamp::server_fingerprint(s, &program),
+                scope,
+            )
+            .is_ok_and(|c| c == mcp_warden_core::stamp::Confirmation::Confirmed)
+        });
         if !confirmed {
             out.push(format!(
-                "server '{}': not confirmed in its current form, so `mcp-warden run {}` asks \
-                 for approval before it starts",
+                "server '{}': not confirmed in its current form for this config dir, so \
+                 `mcp-warden run {}` asks for approval before it starts",
                 s.name, s.name
             ));
         }
@@ -826,7 +835,10 @@ mod tests {
         cfg.preset[0].expires_at = Some(now - chrono::Duration::minutes(1));
         let kc = InMemoryKeychain::new();
         kc.set("server/github/A", Secret::new("v".into())).unwrap();
-        let w = access_warnings(&cfg, &kc, now);
+        let dir = tempfile::tempdir().unwrap();
+        let here = mcp_warden_core::stamp::Scope::of(dir.path(), None).unwrap();
+        let scope = Some(&here);
+        let w = access_warnings(&cfg, &kc, now, scope);
         assert_eq!(w.len(), 3, "{w:?}");
         assert!(w[0].contains("server 'github': not confirmed"));
         assert!(w[1].contains("'gh': access has expired"));
@@ -838,13 +850,19 @@ mod tests {
             &kc,
             &mcp_warden_core::stamp::server_stamp_name("github"),
             &mcp_warden_core::stamp::server_fingerprint(&cfg.server[0], &program),
+            &here,
         )
         .unwrap();
-        assert!(access_warnings(&cfg, &kc, now).is_empty());
+        assert!(access_warnings(&cfg, &kc, now, scope).is_empty());
+        // Confirmed in this dir only (audit 2026-12, X8).
+        let other = tempfile::tempdir().unwrap();
+        let elsewhere = mcp_warden_core::stamp::Scope::of(other.path(), None).unwrap();
+        let w = access_warnings(&cfg, &kc, now, Some(&elsewhere));
+        assert!(w[0].contains("server 'github': not confirmed"), "{w:?}");
 
         // An auto preset that nobody confirmed is reported too.
         cfg.preset[0].approval = ApprovalPolicy::Auto;
-        let w = access_warnings(&cfg, &kc, now);
+        let w = access_warnings(&cfg, &kc, now, scope);
         assert!(w[0].contains("has not been confirmed"), "{w:?}");
     }
 
@@ -1133,10 +1151,13 @@ approval = "auto"
             mcp_warden_core::secret::Secret::new("s3cr3t-VALUE-xyz".into()),
         )
         .unwrap();
+        let config_dir = tempfile::tempdir().unwrap();
+        let scope = mcp_warden_core::stamp::Scope::of(config_dir.path(), None).unwrap();
         mcp_warden_core::stamp::record(
             &kc,
             &mcp_warden_core::stamp::preset_stamp_name("echo"),
             &mcp_warden_core::stamp::preset_fingerprint(&cfg.preset[0]),
+            &scope,
         )
         .unwrap();
         let args = DoctorArgs {
@@ -1146,7 +1167,8 @@ approval = "auto"
             format: "json".into(),
         };
         let (exec, _dir, approval) = probe_executor(ApprovalDecision::Denied);
-        let json = serde_json::to_string(&run_probes(&cfg, &kc, &args, &exec).await).unwrap();
+        let json = serde_json::to_string(&run_probes(&cfg, &kc, &args, &exec, Some(&scope)).await)
+            .unwrap();
         assert_eq!(approval.calls(), 0);
         assert!(json.contains("200"), "{json}");
         crate::testutil::assert_no_secret("doctor --deep", &json, "s3cr3t-VALUE-xyz");
@@ -1207,8 +1229,10 @@ approval = "prompt"
             timeout_seconds: 5,
             format: "json".into(),
         };
-        let (exec, _dir, approval) = probe_executor(ApprovalDecision::Denied);
-        let json = serde_json::to_value(run_probes(&cfg, &kc, &args, &exec).await).unwrap();
+        let (exec, dir, approval) = probe_executor(ApprovalDecision::Denied);
+        let scope = mcp_warden_core::stamp::Scope::of(dir.path(), None).unwrap();
+        let json =
+            serde_json::to_value(run_probes(&cfg, &kc, &args, &exec, Some(&scope)).await).unwrap();
         assert_eq!(approval.calls(), 1);
         assert_eq!(json[0]["status"], "skipped", "{json}");
         assert!(
@@ -1263,8 +1287,10 @@ approval = "auto"
             timeout_seconds: 5,
             format: "json".into(),
         };
-        let (exec, _dir, approval) = probe_executor(ApprovalDecision::Denied);
-        let json = serde_json::to_value(run_probes(&cfg, &kc, &args, &exec).await).unwrap();
+        let (exec, dir, approval) = probe_executor(ApprovalDecision::Denied);
+        let scope = mcp_warden_core::stamp::Scope::of(dir.path(), None).unwrap();
+        let json =
+            serde_json::to_value(run_probes(&cfg, &kc, &args, &exec, Some(&scope)).await).unwrap();
         let seen: Vec<String> = attacker
             .received_requests()
             .await
@@ -1312,9 +1338,11 @@ approval = "deny"
             format: "json".into(),
         };
         let kc = mcp_warden_core::keychain::memory::InMemoryKeychain::new();
-        let (exec, _dir, _) = probe_executor(ApprovalDecision::Denied);
+        let (exec, dir, _) = probe_executor(ApprovalDecision::Denied);
+        let scope = mcp_warden_core::stamp::Scope::of(dir.path(), None).unwrap();
 
-        let json = serde_json::to_value(run_probes(&cfg, &kc, &args, &exec).await).unwrap();
+        let json =
+            serde_json::to_value(run_probes(&cfg, &kc, &args, &exec, Some(&scope)).await).unwrap();
 
         let open = json[0]["warnings"].as_array().unwrap();
         assert_eq!(open.len(), 1, "{json}");

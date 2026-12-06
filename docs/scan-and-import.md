@@ -94,7 +94,7 @@ mcp-warden server add github --force --path "$PATH" --env GITHUB_PERSONAL_ACCESS
   npx -y @modelcontextprotocol/server-github
 ```
 
-or give the command as an absolute path. The server gets that `PATH`, `HOME`, your locale and terminal settings and its keys — nothing else from the caller's environment — and starts in your home directory. The first launch asks you to confirm the program by its full path; so does any later launch where the command resolves to a different file.
+or give the command as an absolute path. The server gets that `PATH`, `HOME`, your locale and terminal settings and its keys — nothing else from the caller's environment — and starts in your home directory. The first launch asks you to confirm the program by its full path; so does any later launch where the command resolves to a different file, and the first launch from another config dir.
 
 `run` refuses to start when:
 - a key is missing;

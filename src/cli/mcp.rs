@@ -38,7 +38,11 @@ pub async fn cmd(config_dir: &Path, account_dir: Option<&Path>) -> Result<()> {
     // Serve exactly the presets validated above; the file is never re-read,
     // so edits made after startup need a restart (and pass validation then).
     // `auto` holds only for presets a human confirmed in this exact form.
-    let (served, warnings) = presets_to_serve(&cfg, keychain.as_ref());
+    // A confirmation holds only in the config dir it was made in (X8).
+    let scope = mcp_warden_core::stamp::Scope::of(config_dir, account_dir)
+        .inspect_err(|e| tracing::warn!("cannot resolve the config dir: {e}"))
+        .ok();
+    let (served, warnings) = presets_to_serve(&cfg, keychain.as_ref(), scope.as_ref());
     for w in warnings {
         tracing::warn!("{w}");
     }
@@ -111,15 +115,17 @@ pub async fn cmd(config_dir: &Path, account_dir: Option<&Path>) -> Result<()> {
 const ANCHOR_EVERY: std::time::Duration = std::time::Duration::from_secs(60);
 
 /// The presets the server serves: the config's, with every `auto` preset
-/// that no human confirmed in its current form run as `prompt` (an agent
-/// may have edited the file, or pointed `MCP_WARDEN_CONFIG_DIR` at its own),
-/// and a warning for each.
+/// that no human confirmed in its current form in this config dir
+/// (`scope`) run as `prompt` (an agent may have edited the file, or pointed
+/// `MCP_WARDEN_CONFIG_DIR` at a dir of its own with a copy of a confirmed
+/// preset), and a warning for each.
 fn presets_to_serve(
     cfg: &Config,
     kc: &dyn KeychainStore,
+    scope: Option<&mcp_warden_core::stamp::Scope>,
 ) -> (Vec<mcp_warden_core::config::Preset>, Vec<String>) {
     let mut presets = cfg.preset.clone();
-    let warnings = mcp_warden_core::stamp::demote_unconfirmed_auto(&mut presets, kc);
+    let warnings = mcp_warden_core::stamp::demote_unconfirmed_auto(&mut presets, kc, scope);
     (presets, warnings)
 }
 
@@ -495,18 +501,29 @@ mod tests {
             "#,
         )
         .unwrap();
-        let (served, warnings) = presets_to_serve(&cfg, &kc);
+        let dir = tempfile::tempdir().unwrap();
+        let scope = mcp_warden_core::stamp::Scope::of(dir.path(), None).unwrap();
+        let (served, warnings) = presets_to_serve(&cfg, &kc, Some(&scope));
         assert_eq!(served[0].approval, ApprovalPolicy::Prompt);
         assert_eq!(warnings.len(), 1);
         mcp_warden_core::stamp::record(
             &kc,
             &mcp_warden_core::stamp::preset_stamp_name("gh"),
             &mcp_warden_core::stamp::preset_fingerprint(&cfg.preset[0]),
+            &scope,
         )
         .unwrap();
-        let (served, warnings) = presets_to_serve(&cfg, &kc);
+        let (served, warnings) = presets_to_serve(&cfg, &kc, Some(&scope));
         assert_eq!(served[0].approval, ApprovalPolicy::Auto);
         assert!(warnings.is_empty());
+
+        // Audit 2026-12, X8: the same preset, copied unchanged into a
+        // config dir the agent started its own server on, asks there.
+        let other = tempfile::tempdir().unwrap();
+        let elsewhere = mcp_warden_core::stamp::Scope::of(other.path(), None).unwrap();
+        let (served, warnings) = presets_to_serve(&cfg, &kc, Some(&elsewhere));
+        assert_eq!(served[0].approval, ApprovalPolicy::Prompt);
+        assert!(warnings[0].contains("for this config dir"), "{warnings:?}");
     }
 
     #[test]
