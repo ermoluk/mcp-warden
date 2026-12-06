@@ -546,9 +546,8 @@ async fn audit_2026_12_c1_the_prompt_shows_all_of_what_runs() {
 /// Audit 2026-12, C3. `the_prompt_names_the_destination_host` added the
 /// destination to the http and db prompts because an agent that edits
 /// config.toml can point a `prompt` preset at its own host. The sftp prompt
-/// still names only the paths, so a `put` to an edited host looks the same.
+/// named only the paths, so a `put` to an edited host looked the same.
 #[tokio::test]
-#[ignore = "audit 2026-12 C3: the sftp prompt does not name the host"]
 async fn audit_2026_12_c3_the_sftp_prompt_names_the_host() {
     let h = Harness::wide_open().await;
     let _ = h

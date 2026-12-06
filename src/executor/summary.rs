@@ -44,8 +44,15 @@ pub fn ssh_run(
     }
 }
 
-pub fn sftp(direction: &str, remote: &str, local: &str) -> String {
-    format!("sftp {direction} {remote} ↔ {local}")
+/// `sftp put deploy.example.com:/srv/app/report.txt ↔ /tmp/report.txt`:
+/// the host comes before the remote path, near the start of the line. The
+/// host is left out when it is not known (a call refused before its preset
+/// was found).
+pub fn sftp(direction: &str, host: Option<&str>, remote: &str, local: &str) -> String {
+    match host {
+        Some(host) => format!("sftp {direction} {host}:{remote} ↔ {local}"),
+        None => format!("sftp {direction} {remote} ↔ {local}"),
+    }
 }
 
 /// `db postgres db.example.com → user_by_id (1 param)`; the host is left out

@@ -311,7 +311,7 @@ pub async fn run(
         local: &local,
     };
     super::policy::check_request(preset, &request).inspect_err(|e| {
-        let summary = super::summary::sftp(dir_str, &remote, &local);
+        let summary = super::summary::sftp(dir_str, preset.host.as_deref(), &remote, &local);
         actx.record_refused(&preset.name, "sftp_transfer", &summary, e)
     })?;
     // The prompt names the file that will really be read or written: the
@@ -322,7 +322,7 @@ pub async fn run(
     } else {
         format!("{} (given as {local})", resolved.display())
     };
-    let summary = super::summary::sftp(dir_str, &remote, &shown);
+    let summary = super::summary::sftp(dir_str, preset.host.as_deref(), &remote, &shown);
     let event_id = actx
         .authorise(preset, "sftp_transfer", &summary, false)
         .await?;
@@ -737,6 +737,7 @@ pub(crate) mod tests {
         .await;
         let summary = approval.shown.lock().unwrap()[0].summary.clone();
         let resolved = real.join("data/x.log").display().to_string();
+        assert!(summary.starts_with("sftp get h:/srv/app/x ↔ "), "{summary}");
         assert!(summary.contains(&format!("↔ {resolved}")), "{summary}");
         assert!(summary.contains(&given), "{summary}");
     }

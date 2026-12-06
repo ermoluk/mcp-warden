@@ -427,7 +427,7 @@ impl WardenServer {
                 self.executor.record_refused(
                     &args.preset_name,
                     "sftp_transfer",
-                    &summary::sftp(&args.direction, &args.remote, &args.local),
+                    &summary::sftp(&args.direction, None, &args.remote, &args.local),
                     &mcp_warden_core::error::WardenError::Validation(msg.clone()),
                 );
                 return Err(McpError::invalid_params(msg, None));
@@ -437,7 +437,7 @@ impl WardenServer {
             .find_preset(
                 &args.preset_name,
                 "sftp_transfer",
-                &summary::sftp(&args.direction, &args.remote, &args.local),
+                &summary::sftp(&args.direction, None, &args.remote, &args.local),
             )
             .await?;
         let resp =

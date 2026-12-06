@@ -1208,7 +1208,7 @@ mod tests {
             &exec,
             "deploy",
             "sftp_transfer",
-            "sftp get /etc/passwd ↔ /tmp/passwd",
+            "sftp get h:/etc/passwd ↔ /tmp/passwd",
             &err,
         );
     }
