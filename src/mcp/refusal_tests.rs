@@ -493,3 +493,78 @@ async fn the_prompt_names_the_destination_host() {
         "db postgres 127.0.0.1 → user_by_id (1 param)"
     );
 }
+
+/// Audit 2026-12, C1. What the human approves must be what runs. The
+/// command may be up to 1024 bytes, but every transport cuts the summary
+/// (`sanitise_for_prompt`) with no marker: 480 characters in the macOS /
+/// Windows dialog and the TUI (`approval/dialog.rs`, `tui.rs`), 240 in the
+/// Linux notification (`desktop.rs`), 600 on Telegram (`telegram.rs`). An
+/// agent puts a harmless start in view and the part that matters after it.
+/// Either the prompt shows all of it, or the call is refused unasked.
+#[tokio::test]
+#[ignore = "audit 2026-12 C1: approval prompts cut the command short and it still runs"]
+async fn audit_2026_12_c1_the_prompt_shows_all_of_what_runs() {
+    use mcp_warden_core::approval::sanitise_for_prompt;
+    let h = Harness::wide_open().await;
+    let tail = "/srv/app/data/production.db";
+    let command = format!(
+        "rm -f {} {tail}",
+        (0..28)
+            .map(|i| format!("/srv/app/tmp/{i:02}.log"))
+            .collect::<Vec<_>>()
+            .join(" ")
+    );
+    assert!(command.len() <= 1024, "{}", command.len());
+    let _ = h
+        .server
+        .ssh_exec(Parameters(SshExecArgs {
+            preset_name: "box".into(),
+            command: command.clone(),
+        }))
+        .await;
+    if h.approval.calls() == 0 {
+        return; // refused before anyone was asked: fine
+    }
+    let shown = h.approval.shown.lock().unwrap();
+    let summary = &shown[0].summary;
+    assert!(summary.ends_with(tail), "{summary}");
+    for (transport, budget) in [
+        ("macOS / Windows dialog, TUI", 480),
+        ("Linux notification", 240),
+        ("Telegram", 600),
+    ] {
+        let seen = sanitise_for_prompt(summary, budget);
+        assert!(
+            seen.contains(tail),
+            "{transport} shows {} of {} characters and never `{tail}`:\n{seen}",
+            seen.chars().count(),
+            summary.chars().count()
+        );
+    }
+}
+
+/// Audit 2026-12, C3. `the_prompt_names_the_destination_host` added the
+/// destination to the http and db prompts because an agent that edits
+/// config.toml can point a `prompt` preset at its own host. The sftp prompt
+/// still names only the paths, so a `put` to an edited host looks the same.
+#[tokio::test]
+#[ignore = "audit 2026-12 C3: the sftp prompt does not name the host"]
+async fn audit_2026_12_c3_the_sftp_prompt_names_the_host() {
+    let h = Harness::wide_open().await;
+    let _ = h
+        .server
+        .sftp_transfer(Parameters(SftpTransferArgs {
+            preset_name: "box".into(),
+            direction: "put".into(),
+            remote: "/srv/app/report.txt".into(),
+            local: "/tmp/mcp-warden-audit-c3.txt".into(),
+        }))
+        .await;
+    let shown = h.approval.shown.lock().unwrap();
+    assert_eq!(shown.len(), 1, "the call should reach the prompt");
+    assert!(
+        shown[0].summary.contains("127.0.0.1"),
+        "{}",
+        shown[0].summary
+    );
+}
