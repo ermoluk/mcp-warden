@@ -782,6 +782,9 @@ fn access_warnings(
             ));
         }
     }
+    // Telegram answers the prompts only once a human confirmed its settings
+    // as they are now, in this config dir (X2 (b)).
+    out.extend(mcp_warden_core::stamp::confirmed_telegram(cfg, kc, scope).1);
     for p in &cfg.preset {
         if crate::executor::policy::check_expiry(p, now).is_err() {
             out.push(format!(
@@ -865,6 +868,36 @@ mod tests {
         cfg.preset[0].approval = ApprovalPolicy::Auto;
         let w = access_warnings(&cfg, &kc, now, scope);
         assert!(w[0].contains("has not been confirmed"), "{w:?}");
+    }
+
+    /// Audit 2026-12, X2 (b): Telegram settings nobody confirmed in this
+    /// config dir are not used, and `doctor` says so.
+    #[test]
+    fn access_warnings_flag_unconfirmed_telegram_settings() {
+        use mcp_warden_core::keychain::memory::InMemoryKeychain;
+        let cfg: Config =
+            toml::from_str("[approval.telegram]\nbot_token_secret = \"tg\"\nchat_id = 42\n")
+                .unwrap();
+        let kc = InMemoryKeychain::new();
+        let dir = tempfile::tempdir().unwrap();
+        let here = mcp_warden_core::stamp::Scope::of(dir.path(), None).unwrap();
+        let w = access_warnings(&cfg, &kc, chrono::Utc::now(), Some(&here));
+        assert_eq!(w.len(), 1, "{w:?}");
+        assert!(w[0].contains("[approval.telegram]"), "{w:?}");
+        assert!(
+            w[0].contains("mcp-warden approval telegram-confirm"),
+            "{w:?}"
+        );
+
+        let tg = cfg.approval.as_ref().unwrap().telegram.as_ref().unwrap();
+        mcp_warden_core::stamp::record(
+            &kc,
+            mcp_warden_core::stamp::TELEGRAM_STAMP,
+            &mcp_warden_core::stamp::telegram_fingerprint(tg),
+            &here,
+        )
+        .unwrap();
+        assert!(access_warnings(&cfg, &kc, chrono::Utc::now(), Some(&here)).is_empty());
     }
 
     fn ssh_with(patterns: &[&str]) -> Preset {

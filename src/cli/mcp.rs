@@ -14,6 +14,7 @@ use mcp_warden_core::config::{Config, TelegramConfig};
 use mcp_warden_core::error::{Result, WardenError};
 use mcp_warden_core::keychain::KeychainStore;
 use mcp_warden_core::presets::frozen::FrozenSource;
+use mcp_warden_core::stamp::Scope;
 use rmcp::ServiceExt;
 use std::path::Path;
 use std::sync::Arc;
@@ -49,8 +50,9 @@ pub async fn cmd(config_dir: &Path, account_dir: Option<&Path>) -> Result<()> {
     let presets: Arc<dyn mcp_warden_core::presets::PresetSource> =
         Arc::new(FrozenSource::new(served));
     let transports = build_approval(&cfg, keychain.as_ref(), config_dir, account_dir)?;
-    // With Telegram configured, listen for `/lock` (and deliver button
-    // presses) for as long as the server runs; servers take turns polling.
+    // With Telegram configured and confirmed, listen for `/lock` (and
+    // deliver button presses) for as long as the server runs; servers take
+    // turns polling. Unconfirmed settings start no listener (X2 (b)).
     if let Some(bot) = transports.telegram.clone() {
         tokio::spawn(bot.listen());
     }
@@ -247,10 +249,15 @@ enum Asking {
     /// confirm`, an `auto` set from the CLI, the first `run` of a wrapped
     /// server) or `unlock`. Never asked in the terminal.
     Confirmation,
+    /// `approval telegram-confirm`: the desktop prompt only. Never
+    /// Telegram, whose bot and chat are what is being confirmed, and never
+    /// the TUI.
+    TelegramSettings,
 }
 
 /// Construct the active approval transport + optional fallback. See
-/// `plan_transports` for how they are chosen.
+/// `plan_transports` for how they are chosen; `[approval.telegram]` counts
+/// only once confirmed (`choose`).
 pub(crate) fn build_approval(
     cfg: &Config,
     kc: &dyn KeychainStore,
@@ -271,6 +278,72 @@ pub(crate) fn build_confirmation_approval(
     account_dir: Option<&Path>,
 ) -> Result<ApprovalTransports> {
     build_transports(cfg, kc, config_dir, account_dir, Asking::Confirmation)
+}
+
+/// The approval transport for `approval telegram-confirm`: the native
+/// desktop prompt, and nothing else.
+pub(crate) fn build_telegram_confirmation_approval(
+    cfg: &Config,
+    kc: &dyn KeychainStore,
+    config_dir: &Path,
+    account_dir: Option<&Path>,
+) -> Result<ApprovalTransports> {
+    build_transports(cfg, kc, config_dir, account_dir, Asking::TelegramSettings)
+}
+
+/// The transports `build_transports` builds, before they are built.
+#[derive(Debug)]
+struct Choice<'a> {
+    primary: Kind,
+    fallback: Option<Kind>,
+    /// The Telegram settings in use: confirmed ones only.
+    telegram: Option<&'a TelegramConfig>,
+}
+
+/// Pick the transports for `asking`. `[approval.telegram]` is used only if
+/// a human confirmed it as it is now in this config dir (`scope`): it says
+/// who answers every prompt, and an agent that can edit the config could
+/// name its own bot and chat (audit 2026-12, X2 (b)). Unconfirmed, it is
+/// treated as absent and `warnings` says so. Everything else is
+/// `plan_transports` and, for confirmations, `confirmation_plan`.
+#[allow(clippy::too_many_arguments)]
+fn choose<'a>(
+    cfg: &'a Config,
+    kc: &dyn KeychainStore,
+    scope: Option<&Scope>,
+    env_choice: Option<&str>,
+    has_native_dialog: bool,
+    stderr_is_tty: bool,
+    asking: Asking,
+    warnings: &mut Vec<String>,
+) -> Result<Choice<'a>> {
+    if asking == Asking::TelegramSettings {
+        return Ok(Choice {
+            primary: Kind::Desktop,
+            fallback: None,
+            telegram: None,
+        });
+    }
+    let (telegram, unconfirmed) = mcp_warden_core::stamp::confirmed_telegram(cfg, kc, scope);
+    warnings.extend(unconfirmed.map(|w| format!("warning: {w}")));
+    if telegram.is_none() && has_native_dialog && env_choice == Some("tui") {
+        warnings.push(TUI_IGNORED.into());
+    }
+    let plan = plan_transports(
+        env_choice,
+        telegram.map(|t| t.desktop_fallback),
+        has_native_dialog,
+        stderr_is_tty,
+    )?;
+    let (primary, fallback) = match asking {
+        Asking::Call => plan,
+        _ => confirmation_plan(plan)?,
+    };
+    Ok(Choice {
+        primary,
+        fallback,
+        telegram,
+    })
 }
 
 fn build_transports(
@@ -300,21 +373,28 @@ fn build_transports(
             });
         }
     }
-    let telegram = cfg.approval.as_ref().and_then(|a| a.telegram.as_ref());
-    let has_native_dialog = cfg!(any(target_os = "macos", windows));
-    if telegram.is_none() && has_native_dialog && env_choice.as_deref() == Some("tui") {
-        eprintln!("{TUI_IGNORED}");
-    }
-    let plan = plan_transports(
+    // Confirmations of the Telegram settings hold in the config dir they
+    // were made in, like every stamp (X8).
+    let scope = Scope::of(config_dir, account_dir).ok();
+    let mut warnings = Vec::new();
+    let chosen = choose(
+        cfg,
+        kc,
+        scope.as_ref(),
         env_choice.as_deref(),
-        telegram.map(|t| t.desktop_fallback),
-        has_native_dialog,
+        cfg!(any(target_os = "macos", windows)),
         std::io::stderr().is_terminal(),
-    )?;
-    let (primary, fallback) = match asking {
-        Asking::Call => plan,
-        Asking::Confirmation => confirmation_plan(plan)?,
-    };
+        asking,
+        &mut warnings,
+    );
+    for w in warnings {
+        eprintln!("{w}");
+    }
+    let Choice {
+        primary,
+        fallback,
+        telegram,
+    } = chosen?;
     let bot = telegram
         .map(|tg| telegram_bot(tg, kc, config_dir, account_dir))
         .transpose()?;
@@ -342,7 +422,8 @@ fn build_transports(
 }
 
 /// Pick the primary approval transport and its fallback. `telegram` is
-/// `Some(desktop_fallback)` when `[approval.telegram]` is configured.
+/// `Some(desktop_fallback)` when `[approval.telegram]` is configured and
+/// confirmed (`choose`).
 ///
 /// 1. `[approval.telegram]` in the config: Telegram, and nothing else
 ///    unless `desktop_fallback = true`. Users pick Telegram when the agent
@@ -420,7 +501,7 @@ fn confirmation_plan((primary, fallback): (Kind, Option<Kind>)) -> Result<(Kind,
             "a terminal prompt can be answered by whatever holds the terminal — the agent \
              included — so it never confirms a preset, a wrapped server or an unlock; unset \
              MCP_WARDEN_APPROVAL_TRANSPORT to use the desktop prompt, or configure \
-             [approval.telegram]"
+             [approval.telegram] and confirm it (`mcp-warden approval telegram-confirm`)"
                 .into(),
         ));
     }
@@ -656,5 +737,150 @@ mod tests {
     #[test]
     fn unknown_env_value_means_desktop_without_telegram() {
         assert_eq!(plan(Some("pigeon"), None, MAC, PIPE), (Kind::Desktop, None));
+    }
+
+    // ---- Audit 2026-12, X2 (b): only confirmed Telegram settings ---------
+
+    /// A config with `[approval.telegram]`, and a config dir of its own.
+    fn telegram_config(chat_id: i64) -> (Config, tempfile::TempDir, Scope) {
+        let cfg: Config = toml::from_str(&format!(
+            "[approval.telegram]\nbot_token_secret = \"tg_bot_token\"\nchat_id = {chat_id}\n\
+             desktop_fallback = true\n"
+        ))
+        .unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let scope = Scope::of(dir.path(), None).unwrap();
+        (cfg, dir, scope)
+    }
+
+    fn confirm_telegram_settings(kc: &dyn KeychainStore, cfg: &Config, scope: &Scope) {
+        let tg = cfg.approval.as_ref().unwrap().telegram.as_ref().unwrap();
+        mcp_warden_core::stamp::record(
+            kc,
+            mcp_warden_core::stamp::TELEGRAM_STAMP,
+            &mcp_warden_core::stamp::telegram_fingerprint(tg),
+            scope,
+        )
+        .unwrap();
+    }
+
+    /// The X2 (b) attack: the agent writes an `[approval.telegram]` naming
+    /// its own bot and chat. Nobody confirmed it, so neither tool calls
+    /// (`build_approval`) nor the CLI's confirmations
+    /// (`build_confirmation_approval`) go to Telegram, and the `/lock`
+    /// listener does not start: the desktop prompt asks, and stderr says
+    /// how to confirm. `MCP_WARDEN_APPROVAL_TRANSPORT=telegram` does not
+    /// bring it back. Confirmed as it is, it is used; edited afterwards
+    /// (another chat), it is not.
+    #[test]
+    fn audit_2026_12_x2b_only_confirmed_telegram_settings_are_used() {
+        let kc = mcp_warden_core::keychain::memory::InMemoryKeychain::new();
+        let (cfg, _dir, scope) = telegram_config(666);
+        for asking in [Asking::Call, Asking::Confirmation] {
+            for env in [None, Some("telegram")] {
+                for (native, tty) in [(MAC, PIPE), (MAC, TTY), (LINUX, PIPE), (LINUX, TTY)] {
+                    let mut warnings = Vec::new();
+                    let chosen = choose(
+                        &cfg,
+                        &kc,
+                        Some(&scope),
+                        env,
+                        native,
+                        tty,
+                        asking,
+                        &mut warnings,
+                    )
+                    .unwrap();
+                    assert!(chosen.telegram.is_none(), "{asking:?} {env:?}");
+                    assert_eq!(chosen.primary, Kind::Desktop, "{asking:?} {env:?}");
+                    assert_ne!(chosen.fallback, Some(Kind::Telegram));
+                    assert_eq!(warnings.len(), 1, "{warnings:?}");
+                    assert!(
+                        warnings[0].contains("mcp-warden approval telegram-confirm"),
+                        "{warnings:?}"
+                    );
+                }
+            }
+        }
+        // A config dir that cannot be resolved confirms nothing either.
+        let chosen = choose(&cfg, &kc, None, None, MAC, PIPE, Asking::Call, &mut vec![]).unwrap();
+        assert_eq!((chosen.primary, chosen.fallback), (Kind::Desktop, None));
+
+        confirm_telegram_settings(&kc, &cfg, &scope);
+        for asking in [Asking::Call, Asking::Confirmation] {
+            let mut warnings = Vec::new();
+            let chosen = choose(
+                &cfg,
+                &kc,
+                Some(&scope),
+                None,
+                MAC,
+                PIPE,
+                asking,
+                &mut warnings,
+            )
+            .unwrap();
+            assert_eq!(chosen.primary, Kind::Telegram, "{asking:?}");
+            assert_eq!(chosen.telegram.map(|t| t.chat_id), Some(666));
+            assert!(warnings.is_empty(), "{warnings:?}");
+        }
+
+        let (edited, _, _) = telegram_config(777);
+        let mut warnings = Vec::new();
+        let chosen = choose(
+            &edited,
+            &kc,
+            Some(&scope),
+            None,
+            MAC,
+            PIPE,
+            Asking::Call,
+            &mut warnings,
+        )
+        .unwrap();
+        assert_eq!(chosen.primary, Kind::Desktop);
+        assert!(chosen.telegram.is_none());
+        assert!(
+            warnings[0].contains("changed since it was confirmed"),
+            "{warnings:?}"
+        );
+    }
+
+    /// `approval telegram-confirm` asks through the desktop prompt only:
+    /// never Telegram — the bot being confirmed must not confirm itself,
+    /// even settings confirmed before — and never the TUI, whatever the
+    /// environment says.
+    #[test]
+    fn audit_2026_12_x2b_the_telegram_confirmation_asks_the_desktop_only() {
+        let kc = mcp_warden_core::keychain::memory::InMemoryKeychain::new();
+        let (cfg, _dir, scope) = telegram_config(666);
+        for confirmed in [false, true] {
+            if confirmed {
+                confirm_telegram_settings(&kc, &cfg, &scope);
+            }
+            for env in [None, Some("telegram"), Some("tui"), Some("desktop")] {
+                for (native, tty) in [(MAC, PIPE), (MAC, TTY), (LINUX, PIPE), (LINUX, TTY)] {
+                    let mut warnings = Vec::new();
+                    let chosen = choose(
+                        &cfg,
+                        &kc,
+                        Some(&scope),
+                        env,
+                        native,
+                        tty,
+                        Asking::TelegramSettings,
+                        &mut warnings,
+                    )
+                    .unwrap();
+                    assert_eq!(
+                        (chosen.primary, chosen.fallback),
+                        (Kind::Desktop, None),
+                        "{env:?} native {native} tty {tty}"
+                    );
+                    assert!(chosen.telegram.is_none());
+                    assert!(warnings.is_empty(), "{warnings:?}");
+                }
+            }
+        }
     }
 }

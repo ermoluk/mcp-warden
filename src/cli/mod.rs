@@ -46,7 +46,9 @@ pub enum Command {
     },
     /// Show recent audit log entries (read-only — append-only by design).
     Audit(audit::AuditArgs),
-    /// Set the approval policy for a preset.
+    /// Set the approval policy for a preset; `approval telegram-test` checks
+    /// the Telegram setup and `approval telegram-confirm` confirms it (until
+    /// then, Telegram is not used).
     Approval(approval::ApprovalArgs),
     /// Run the MCP server over stdio (consumed by the AI agent).
     Mcp,

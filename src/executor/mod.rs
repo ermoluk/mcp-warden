@@ -63,6 +63,17 @@ pub const NOT_FINISHED: &str = "did not finish: the call ended before its outcom
                                 (cancelled by the client, the server stopped, or it crashed); \
                                 the action may have started";
 
+/// How the error starts that `authorise` returns when the transport could
+/// not show the prompt at all.
+const PROMPT_NOT_SHOWN: &str = "approval prompt could not be shown";
+
+/// Whether `err` is `authorise`'s answer to a prompt the transport could
+/// not show (the transport returned an error) — not a denial, a timeout, or
+/// a call refused before anyone was asked. Only `prompt_failed` builds it.
+pub fn prompt_not_shown(err: &WardenError) -> bool {
+    matches!(err, WardenError::Executor(m) if m.starts_with(PROMPT_NOT_SHOWN))
+}
+
 /// The audit event of one call, from `record_pending` in
 /// [`ActionExecutor::authorise`] to its outcome. Every event `authorise`
 /// opens gets exactly one outcome, on every path: `authorise` records the
@@ -573,7 +584,7 @@ impl ActionExecutor {
             .record_decision(call.event_id, AuditDecision::Failed)?;
         call.record_err(message.clone());
         Ok(WardenError::Executor(format!(
-            "approval prompt could not be shown ({message}); the action did not run"
+            "{PROMPT_NOT_SHOWN} ({message}); the action did not run"
         )))
     }
 

@@ -19,12 +19,15 @@ regardless of transport.
 
 Resolved once when `mcp-warden mcp` starts (config is load-once-and-freeze):
 
-1. **`[approval.telegram]`** block present in `config.toml` → Telegram, and
-   only Telegram. `MCP_WARDEN_APPROVAL_TRANSPORT` may then only be
-   `telegram`; any other value refuses to start. The environment comes from
-   the MCP client's config, which an agent may be able to edit, and Telegram
-   is what you pick when the agent can drive your screen — a dialog it could
-   click must not replace it.
+1. **`[approval.telegram]`** block present in `config.toml` *and confirmed*
+   (`mcp-warden approval telegram-confirm`, see [below](#confirm-the-settings))
+   → Telegram, and only Telegram. `MCP_WARDEN_APPROVAL_TRANSPORT` may then
+   only be `telegram`; any other value refuses to start. The environment
+   comes from the MCP client's config, which an agent may be able to edit,
+   and Telegram is what you pick when the agent can drive your screen — a
+   dialog it could click must not replace it. A Telegram block nobody
+   confirmed, or one edited since, is ignored as if it were not there, with
+   a warning on stderr.
 2. **`MCP_WARDEN_APPROVAL_TRANSPORT`** env var — `desktop`, or `tui` on
    Linux. On macOS and Windows `tui` is ignored, with a warning on stderr,
    and the native dialog asks: whoever starts mcp-warden chooses its
@@ -84,8 +87,9 @@ the confirmation that follows when `preset add`, `preset add-query`, `preset
 grant` or `approval … auto --confirm-auto` leaves a preset `auto`), the
 first `run` of a wrapped server, and `unlock`. They create lasting trust or
 lift the kill switch, so on every platform they ask only through the
-desktop prompt or Telegram, never the TUI: the Linux terminal fallback is
-skipped (an unanswered prompt stays a timeout), and with
+desktop prompt or a confirmed Telegram (`approval telegram-confirm` asks
+through the desktop prompt alone), never the TUI: the Linux terminal
+fallback is skipped (an unanswered prompt stays a timeout), and with
 `MCP_WARDEN_APPROVAL_TRANSPORT=tui` on Linux they refuse to ask at all —
 nothing is confirmed, and the lock stays. `doctor --deep --include-prompt`
 probes ask like tool calls.
@@ -175,8 +179,57 @@ Telegram and please open an issue.
    desktop_fallback = false             # optional: ask locally after a timeout
    ```
 
+5. Confirm the settings — see [Confirm the settings](#confirm-the-settings):
+
+   ```bash
+   mcp-warden approval telegram-test      # optional: check token and chat first
+   mcp-warden approval telegram-confirm   # approve in the desktop prompt
+   ```
+
 `mcp-warden mcp` refuses to start if `bot_token_secret` is not in the
 keychain or `chat_id` is zero.
+
+### Confirm the settings
+
+`[approval.telegram]` says who answers every prompt, and `config.toml` is a
+file an agent with file access can edit (or replace, by pointing
+`MCP_WARDEN_CONFIG_DIR` at a dir of its own). A section naming the agent's
+own bot and chat would send every prompt, and every confirmation, to
+whoever pressed Approve there. So mcp-warden uses the section only once you
+have confirmed it, as it is, in that config dir:
+
+```bash
+mcp-warden approval telegram-confirm
+```
+
+asks in the desktop prompt — the macOS or Windows dialog, the Linux
+notification; never Telegram itself, never the terminal — showing the chat
+id, the keychain entry the token comes from and the config dir, and records
+the confirmation in the keychain (`stamp/telegram`) and in the audit log
+(`confirm_telegram`). Until then, and after any edit to the section (another
+chat, another entry, a new timeout, `desktop_fallback`), Telegram is not
+used: prompts go to the desktop prompt, `/lock` in Telegram does nothing,
+and the server, `doctor` and `telegram-test` say so. Restart running MCP
+servers after confirming. Like every confirmation, it holds only in the
+config dir it was made in. *Upgrading from 0.6.x: run it once, or prompts
+go to the desktop prompt instead of Telegram.*
+
+**Linux without a desktop session.** The notification needs a session bus,
+so on a headless box the desktop prompt cannot be shown and the
+confirmation fails — which would leave Telegram unusable exactly where it is
+the only prompt. There, and only on Linux,
+
+```bash
+mcp-warden approval telegram-confirm --without-desktop
+```
+
+first tries the desktop prompt and, only if it cannot be shown at all (not
+if it is denied or times out), confirms the settings without asking anyone:
+trust on first use, audited as such. That is no stronger than the Linux
+notification itself, whose session bus the caller's environment chooses
+(threat model R1) — so run it yourself, check the chat id and keychain
+entry it prints, and keep the box's config dir out of the agent's reach. macOS and
+Windows always have their dialog and refuse the flag.
 
 ### What you see
 
@@ -232,7 +285,9 @@ mcp-warden approval telegram-test
 ```
 
 checks the token (`getMe`), sends a test prompt to `chat_id`, and tells you
-which button you pressed — or what to fix if no press arrives.
+which button you pressed — or what to fix if no press arrives. It works on
+settings not yet confirmed, and reminds you to run `approval
+telegram-confirm` if they are not.
 
 ### `/lock` from your phone
 
@@ -244,8 +299,8 @@ still needs `mcp-warden unlock` on the computer. `/lock` from any other chat
 is ignored.
 
 For `/lock` to arrive when nothing is asking, every `mcp-warden mcp` with
-`[approval.telegram]` listens in the background. Telegram hands each update
-to one `getUpdates` caller, so the servers — one per Claude session — take
+a confirmed `[approval.telegram]` listens in the background. Telegram hands
+each update to one `getUpdates` caller, so the servers — one per Claude session — take
 turns through a file lock (`<config dir>/telegram/poll.lock`) and share the
 offset (`telegram/offset`); whoever polls handles `/lock` and passes button
 presses to the server that asked. Don't point the bot at another program

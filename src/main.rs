@@ -25,7 +25,12 @@ async fn main() -> anyhow::Result<()> {
         }
         cli::Command::Audit(args) => cli::audit::run(args, &audit_db, store.as_ref(), &config_dir)?,
         cli::Command::Approval(args) if args.is_telegram_test() => {
+            args.check_flags()?;
             cli::approval::telegram_test(&config_dir, account_dir, store).await?
+        }
+        cli::Command::Approval(args) if args.is_telegram_confirm() => {
+            cli::approval::telegram_confirm(&config_dir, account_dir, store, args.without_desktop)
+                .await?
         }
         cli::Command::Approval(args) => {
             let name = args.preset.clone();

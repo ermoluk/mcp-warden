@@ -5,11 +5,11 @@
 //! `MCP_WARDEN_CONFIG_DIR` at a config of its own, and the next server
 //! start would load it. So the decisions that let a credential be used
 //! without a prompt — an `auto` preset, a wrapped server launched with its
-//! keys — count only when a human confirmed that very entry through the
-//! approval transport. The confirmation is a keychain entry holding the
-//! SHA-256 of the entry's canonical form (`stamp/preset/<name>`,
-//! `stamp/server/<name>`); any edit to the entry changes the hash and voids
-//! it.
+//! keys — and the one that says who answers the prompts — the Telegram bot
+//! and chat — count only when a human confirmed that very entry. The
+//! confirmation is a keychain entry holding the SHA-256 of the entry's
+//! canonical form (`stamp/preset/<name>`, `stamp/server/<name>`,
+//! `stamp/telegram`); any edit to the entry changes the hash and voids it.
 //!
 //! The keychain is the one store the agent cannot write without going
 //! through the OS (threat model, N2), and the CLI writes a stamp only after
@@ -30,7 +30,7 @@
 //! own config dir — found from the OS account, never the environment — and
 //! nowhere else; the next confirmation there replaces it.
 
-use crate::config::{ApprovalPolicy, Preset, WrappedServer};
+use crate::config::{ApprovalPolicy, Config, Preset, TelegramConfig, WrappedServer};
 use crate::error::Result;
 use crate::keychain::KeychainStore;
 use crate::secret::Secret;
@@ -162,6 +162,60 @@ fn hash(bytes: &[u8]) -> String {
         .iter()
         .map(|b| format!("{b:02x}"))
         .collect()
+}
+
+/// SHA-256, hex, of the `[approval.telegram]` table as JSON: every field —
+/// the chat, the keychain entry the bot token comes from, the timeout, the
+/// desktop fallback, and any field added later — so any edit voids a stamp.
+pub fn telegram_fingerprint(t: &TelegramConfig) -> String {
+    hash(&serde_json::to_vec(t).unwrap_or_default())
+}
+
+/// The keychain entry that holds the stamp of `[approval.telegram]`.
+pub const TELEGRAM_STAMP: &str = "stamp/telegram";
+
+/// Whether `[approval.telegram]` as configured (`t`) was confirmed in
+/// `scope`'s config dir.
+pub fn telegram_state(
+    kc: &dyn KeychainStore,
+    t: &TelegramConfig,
+    scope: &Scope,
+) -> Result<Confirmation> {
+    check(kc, TELEGRAM_STAMP, &telegram_fingerprint(t), scope)
+}
+
+/// The config's `[approval.telegram]`, if a human confirmed it as it is now
+/// in this config dir (`mcp-warden approval telegram-confirm`); otherwise
+/// `None`, and a warning saying why when the config has one. Nothing uses
+/// unconfirmed settings — not the prompts, not the CLI's confirmations, not
+/// the `/lock` listener — because an agent that can edit config.toml (or
+/// choose `MCP_WARDEN_CONFIG_DIR`) could otherwise send every prompt to its
+/// own bot and chat and approve it there (audit 2026-12, X2 (b)). Without a
+/// scope — the config dir could not be resolved — nothing is confirmed.
+pub fn confirmed_telegram<'a>(
+    cfg: &'a Config,
+    kc: &dyn KeychainStore,
+    scope: Option<&Scope>,
+) -> (Option<&'a TelegramConfig>, Option<String>) {
+    let Some(t) = cfg.approval.as_ref().and_then(|a| a.telegram.as_ref()) else {
+        return (None, None);
+    };
+    let state = scope
+        .and_then(|scope| telegram_state(kc, t, scope).ok())
+        .unwrap_or(Confirmation::Missing);
+    let why = match state {
+        Confirmation::Confirmed => return (Some(t), None),
+        Confirmation::Missing => "has not been confirmed for this config dir",
+        Confirmation::Changed => "changed since it was confirmed",
+    };
+    (
+        None,
+        Some(format!(
+            "[approval.telegram] {why}, so it is not used: prompts go to the desktop prompt \
+             instead and `/lock` in Telegram does nothing, until you run `mcp-warden approval \
+             telegram-confirm`"
+        )),
+    )
 }
 
 /// The keychain entry that holds a preset's stamp.
@@ -870,6 +924,132 @@ mod tests {
         assert_eq!(
             presets[0].commands[0].approval,
             Some(ApprovalPolicy::Prompt)
+        );
+    }
+
+    // ---- Audit 2026-12, X2 (b): the Telegram settings --------------------
+
+    fn telegram_cfg(extra: &str) -> crate::config::Config {
+        toml::from_str(&format!(
+            r#"
+            [approval.telegram]
+            bot_token_secret = "tg_bot_token"
+            chat_id = 123456789
+            {extra}
+            "#
+        ))
+        .unwrap()
+    }
+
+    fn telegram_of(cfg: &crate::config::Config) -> &TelegramConfig {
+        cfg.approval.as_ref().unwrap().telegram.as_ref().unwrap()
+    }
+
+    /// The X2 (b) attack: the agent writes an `[approval.telegram]` that
+    /// names its own bot and chat, so every prompt — and every confirmation
+    /// — would go to whoever it chose. Nobody confirmed that section, so it
+    /// is not used; confirmed as it is, in this dir, it is.
+    #[test]
+    fn audit_2026_12_x2b_unconfirmed_telegram_settings_are_not_used() {
+        let kc = InMemoryKeychain::new();
+        let (_dir, scope) = dir();
+        let cfg = telegram_cfg("");
+        let (used, warning) = confirmed_telegram(&cfg, &kc, Some(&scope));
+        assert!(used.is_none());
+        let warning = warning.unwrap();
+        assert!(
+            warning.contains("has not been confirmed for this config dir"),
+            "{warning}"
+        );
+        assert!(
+            warning.contains("mcp-warden approval telegram-confirm"),
+            "{warning}"
+        );
+
+        record(
+            &kc,
+            TELEGRAM_STAMP,
+            &telegram_fingerprint(telegram_of(&cfg)),
+            &scope,
+        )
+        .unwrap();
+        let (used, warning) = confirmed_telegram(&cfg, &kc, Some(&scope));
+        assert_eq!(used.map(|t| t.chat_id), Some(123456789));
+        assert_eq!(warning, None);
+        assert_eq!(
+            telegram_state(&kc, telegram_of(&cfg), &scope).unwrap(),
+            Confirmation::Confirmed
+        );
+
+        // Confirmed in one dir, not in another; without a scope, nowhere.
+        let (_b, in_b) = dir();
+        assert!(confirmed_telegram(&cfg, &kc, Some(&in_b)).0.is_none());
+        assert!(confirmed_telegram(&cfg, &kc, None).0.is_none());
+    }
+
+    /// Any edit to the section — the chat, the bot's keychain entry, the
+    /// timeout, the desktop fallback — voids the confirmation.
+    #[test]
+    fn any_edit_to_the_telegram_settings_unconfirms_them() {
+        let kc = InMemoryKeychain::new();
+        let (_dir, scope) = dir();
+        let cfg = telegram_cfg("");
+        record(
+            &kc,
+            TELEGRAM_STAMP,
+            &telegram_fingerprint(telegram_of(&cfg)),
+            &scope,
+        )
+        .unwrap();
+        let edits = [
+            telegram_cfg("").approval.map(|mut a| {
+                a.telegram.as_mut().unwrap().chat_id = 666;
+                a
+            }),
+            telegram_cfg("").approval.map(|mut a| {
+                a.telegram.as_mut().unwrap().bot_token_secret = "agent_bot".into();
+                a
+            }),
+            telegram_cfg("timeout_seconds = 3600").approval,
+            telegram_cfg("desktop_fallback = true").approval,
+        ];
+        for approval in edits {
+            let edited = crate::config::Config {
+                approval,
+                ..Default::default()
+            };
+            let (used, warning) = confirmed_telegram(&edited, &kc, Some(&scope));
+            assert!(used.is_none(), "{edited:?}");
+            assert!(
+                warning
+                    .as_deref()
+                    .is_some_and(|w| w.contains("changed since it was confirmed")),
+                "{warning:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn without_a_telegram_section_there_is_nothing_to_confirm() {
+        let kc = InMemoryKeychain::new();
+        let (_dir, scope) = dir();
+        let cfg = crate::config::Config::default();
+        let (used, warning) = confirmed_telegram(&cfg, &kc, Some(&scope));
+        assert!(used.is_none());
+        assert_eq!(warning, None);
+    }
+
+    /// The fingerprint of a section as configured today. A new
+    /// `TelegramConfig` field must stay out of the JSON while it is unset,
+    /// or every confirmed Telegram setup falls back to the desktop prompt on
+    /// upgrade.
+    #[test]
+    fn the_fingerprint_of_existing_telegram_settings_does_not_change() {
+        // {"bot_token_secret":"tg_bot_token","chat_id":123456789,"timeout_seconds":120}
+        let cfg = telegram_cfg("timeout_seconds = 120");
+        assert_eq!(
+            telegram_fingerprint(telegram_of(&cfg)),
+            "d695e2414959c7ff0d6945b51f180709ea235ecb1d0765c1c05699d3474ef4a8"
         );
     }
 

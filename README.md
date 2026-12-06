@@ -141,6 +141,7 @@ mcp-warden run github               # what the rewired entry runs: the server, w
 | `mcp-warden preset revoke <name>`          | End access to a preset now (next server start; `lock` for immediately) |
 | `mcp-warden lock [--reason …]`             | Kill switch: every MCP server, whatever config dir it was started on, refuses every call from its next one on (or send `/lock` to the Telegram bot) |
 | `mcp-warden approval telegram-test`        | Check the Telegram setup: token, chat, a test prompt you answer |
+| `mcp-warden approval telegram-confirm`     | Confirm `[approval.telegram]` in the desktop prompt; until then, and after any edit to it, Telegram is not used (`--without-desktop` on a headless Linux box: trust on first use) |
 | `mcp-warden unlock`                        | Remove the lock (this config dir's and the account-wide one) after a human approves it in the dialog / Telegram |
 | `mcp-warden scan`                          | Find plaintext keys in MCP client configs and `.env` files (never prints values) |
 | `mcp-warden import`                        | Move the keys `scan` found into the keychain and point the client at `mcp-warden run` |

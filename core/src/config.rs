@@ -88,6 +88,38 @@ pub struct TelegramConfig {
     pub desktop_fallback: bool,
 }
 
+impl TelegramConfig {
+    /// The section names a keychain entry that exists and is not one of
+    /// mcp-warden's own records, and a chat.
+    pub fn validate(&self, kc: &dyn KeychainStore) -> Result<()> {
+        if self.bot_token_secret.is_empty() {
+            return Err(WardenError::Validation(
+                "approval.telegram.bot_token_secret is empty".into(),
+            ));
+        }
+        if crate::stamp::is_reserved_name(&self.bot_token_secret) {
+            return Err(WardenError::Validation(format!(
+                "approval.telegram.bot_token_secret '{}' is reserved for mcp-warden's own \
+                 records",
+                self.bot_token_secret
+            )));
+        }
+        if self.chat_id == 0 {
+            return Err(WardenError::Validation(
+                "approval.telegram.chat_id is zero — expected a numeric Telegram chat id".into(),
+            ));
+        }
+        if kc.get(&self.bot_token_secret)?.is_none() {
+            return Err(WardenError::Validation(format!(
+                "approval.telegram.bot_token_secret refers to keychain entry '{}' which is not \
+                 present — run: mcp-warden secret add {}",
+                self.bot_token_secret, self.bot_token_secret
+            )));
+        }
+        Ok(())
+    }
+}
+
 #[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct Preset {
     pub name: String,
@@ -582,31 +614,7 @@ impl Config {
         if let Some(approval) = &self.approval
             && let Some(tg) = &approval.telegram
         {
-            if tg.bot_token_secret.is_empty() {
-                return Err(WardenError::Validation(
-                    "approval.telegram.bot_token_secret is empty".into(),
-                ));
-            }
-            if crate::stamp::is_reserved_name(&tg.bot_token_secret) {
-                return Err(WardenError::Validation(format!(
-                    "approval.telegram.bot_token_secret '{}' is reserved for mcp-warden's own \
-                     records",
-                    tg.bot_token_secret
-                )));
-            }
-            if tg.chat_id == 0 {
-                return Err(WardenError::Validation(
-                    "approval.telegram.chat_id is zero — expected a numeric Telegram chat id"
-                        .into(),
-                ));
-            }
-            if kc.get(&tg.bot_token_secret)?.is_none() {
-                return Err(WardenError::Validation(format!(
-                    "approval.telegram.bot_token_secret refers to keychain entry '{}' which is not present — \
-                     run: mcp-warden secret add {}",
-                    tg.bot_token_secret, tg.bot_token_secret
-                )));
-            }
+            tg.validate(kc)?;
         }
         Ok(())
     }

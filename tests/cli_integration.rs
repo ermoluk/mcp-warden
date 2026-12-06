@@ -228,6 +228,37 @@ fn approval_command_clears_window_when_switching_to_deny() {
     assert!(cfg.contains("approval = \"deny\""), "{cfg}");
 }
 
+/// Audit 2026-12, X2 (b): `approval telegram-confirm` needs a Telegram
+/// section, and `--without-desktop` belongs to it alone — and, on macOS and
+/// Windows, to nothing at all.
+#[test]
+fn telegram_confirm_refuses_what_it_cannot_confirm() {
+    let tmp = tempfile::tempdir().unwrap();
+    seed_prompt_preset(tmp.path());
+    cmd()
+        .env("MCP_WARDEN_CONFIG_DIR", tmp.path())
+        .args(["approval", "telegram-confirm"])
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("no [approval.telegram]"));
+    cmd()
+        .env("MCP_WARDEN_CONFIG_DIR", tmp.path())
+        .args(["approval", "github-read", "prompt", "--without-desktop"])
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("telegram-confirm"));
+    let cfg = fs::read_to_string(tmp.path().join("config.toml")).unwrap();
+    assert!(cfg.contains("approval = \"prompt\""), "{cfg}");
+    if cfg!(any(target_os = "macos", windows)) {
+        cmd()
+            .env("MCP_WARDEN_CONFIG_DIR", tmp.path())
+            .args(["approval", "telegram-confirm", "--without-desktop"])
+            .assert()
+            .failure()
+            .stderr(predicate::str::contains("only on Linux"));
+    }
+}
+
 const OPEN_PATHS_WARNING: &str =
     "preset 'github-read' has no allowed_paths: every path under https://api.github.com is allowed";
 

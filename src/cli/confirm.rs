@@ -6,6 +6,9 @@
 //! the prompt names that dir, and moving a config dir means confirming
 //! again (audit 2026-12, X8).
 //!
+//! The Telegram settings, which say who answers every prompt, are confirmed
+//! the same way, through the desktop prompt only (audit 2026-12, X2 (b)).
+//!
 //! The CLI cannot tell a human from an agent at the keyboard — an agent
 //! with a shell can pass `--confirm-auto` too — so every confirmation is a
 //! prompt in the dialog / notification / Telegram, like `mcp-warden unlock`,
@@ -13,7 +16,7 @@
 
 use crate::executor::ActionExecutor;
 use mcp_warden_core::audit::sqlite_sink::LocalSqlite;
-use mcp_warden_core::config::{ApprovalPolicy, Config, Preset, WrappedServer};
+use mcp_warden_core::config::{ApprovalPolicy, Config, Preset, TelegramConfig, WrappedServer};
 use mcp_warden_core::error::{Result, WardenError};
 use mcp_warden_core::keychain::KeychainStore;
 use mcp_warden_core::stamp::{self, Confirmation, Scope};
@@ -21,8 +24,9 @@ use std::path::Path;
 use std::sync::Arc;
 
 /// An executor that asks through the configured approval transport — never
-/// the TUI, which answers to whoever holds the terminal — and records in the
-/// audit log, for confirmations made from the CLI.
+/// the TUI, which answers to whoever holds the terminal, and Telegram only
+/// once its settings are confirmed — and records in the audit log, for
+/// confirmations made from the CLI.
 pub fn executor(
     config_dir: &Path,
     account_dir: Option<&Path>,
@@ -31,6 +35,32 @@ pub fn executor(
 ) -> Result<ActionExecutor> {
     let transports =
         crate::cli::mcp::build_confirmation_approval(cfg, store.as_ref(), config_dir, account_dir)?;
+    executor_with(config_dir, transports, store)
+}
+
+/// An executor for `approval telegram-confirm`: it asks through the desktop
+/// prompt only, never Telegram (the bot being confirmed must not confirm
+/// itself) and never the TUI.
+pub fn telegram_executor(
+    config_dir: &Path,
+    account_dir: Option<&Path>,
+    cfg: &Config,
+    store: Arc<dyn KeychainStore>,
+) -> Result<ActionExecutor> {
+    let transports = crate::cli::mcp::build_telegram_confirmation_approval(
+        cfg,
+        store.as_ref(),
+        config_dir,
+        account_dir,
+    )?;
+    executor_with(config_dir, transports, store)
+}
+
+fn executor_with(
+    config_dir: &Path,
+    transports: crate::cli::mcp::ApprovalTransports,
+    store: Arc<dyn KeychainStore>,
+) -> Result<ActionExecutor> {
     std::fs::create_dir_all(config_dir).map_err(WardenError::Io)?;
     let audit = Arc::new(LocalSqlite::open(&config_dir.join("audit.db"))?);
     Ok(ActionExecutor::new(
@@ -123,6 +153,95 @@ pub async fn ensure_server_confirmed(
         .await?;
     let stamped = stamp::record(exec.keychain.as_ref(), &entry, &fingerprint, scope);
     call.finish(stamped, |_| 200)
+}
+
+/// How `confirm_telegram` came to stamp the Telegram settings.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TelegramConfirmed {
+    /// A human approved them in the desktop prompt.
+    Approved,
+    /// The desktop prompt could not be shown and `--without-desktop` (only
+    /// where there is no native dialog) stamped them on trust.
+    OnTrust,
+}
+
+/// Ask a human, through `exec`'s transport — the desktop prompt
+/// (`telegram_executor`) — to confirm `[approval.telegram]` as it is now in
+/// `scope`'s config dir, then stamp it. Denied, timed out or failed: no
+/// stamp. With `on_trust_without_desktop` — `--without-desktop`, allowed
+/// only where there is no native dialog — a prompt that could not be shown
+/// at all (an error from the transport, not a denial, a timeout or a
+/// refusal) stamps the settings anyway, as its own audit event: trust on
+/// first use, for a box without a desktop session.
+pub async fn confirm_telegram(
+    exec: &ActionExecutor,
+    tg: &TelegramConfig,
+    scope: &Scope,
+    on_trust_without_desktop: bool,
+) -> Result<TelegramConfirmed> {
+    let summary = telegram_summary(tg, scope);
+    let fingerprint = stamp::telegram_fingerprint(tg);
+    let stamp = || {
+        stamp::record(
+            exec.keychain.as_ref(),
+            stamp::TELEGRAM_STAMP,
+            &fingerprint,
+            scope,
+        )
+    };
+    match exec
+        .authorise(&prompt_preset(), "confirm_telegram", &summary, true)
+        .await
+    {
+        Ok(call) => {
+            call.finish(stamp(), |_| 200)?;
+            Ok(TelegramConfirmed::Approved)
+        }
+        Err(e) if on_trust_without_desktop && crate::executor::prompt_not_shown(&e) => {
+            use mcp_warden_core::audit::{AuditDecision, AuditOutcome};
+            let id = exec.audit.record_pending(
+                "mcp-warden",
+                "confirm_telegram",
+                &format!(
+                    "{summary} — on trust, without a prompt (--without-desktop): the desktop \
+                     prompt could not be shown"
+                ),
+            )?;
+            exec.audit.record_decision(id, AuditDecision::Auto)?;
+            let stamped = stamp();
+            let outcome = match &stamped {
+                Ok(()) => AuditOutcome::Ok { status: 200 },
+                Err(e) => AuditOutcome::Err {
+                    message: e.to_string(),
+                },
+            };
+            exec.audit.record_outcome(id, outcome)?;
+            stamped.map(|()| TelegramConfirmed::OnTrust)
+        }
+        Err(e) => Err(e),
+    }
+}
+
+/// What the confirmation prompt says about `[approval.telegram]`: where
+/// every prompt would go, which keychain entry the bot's token comes from,
+/// what else the section changes, and the config dir it holds in.
+fn telegram_summary(tg: &TelegramConfig, scope: &Scope) -> String {
+    let timeout = tg
+        .timeout_seconds
+        .map(|t| format!(", timeout {t} s"))
+        .unwrap_or_default();
+    let fallback = if tg.desktop_fallback {
+        ", then the desktop prompt after a Telegram timeout"
+    } else {
+        ""
+    };
+    format!(
+        "Send every approval prompt to Telegram chat {}, through the bot whose token is in \
+         keychain entry '{}'{timeout}{fallback} — config dir {}",
+        tg.chat_id,
+        tg.bot_token_secret,
+        scope.dir().display()
+    )
 }
 
 /// `mcp-warden preset confirm [NAME]...`: confirm the named presets, or
@@ -472,6 +591,155 @@ mod tests {
             ensure_server_confirmed(&denying, &s, Path::new("/bin/sh"), &scope)
                 .await
                 .is_err()
+        );
+    }
+
+    // ---- Audit 2026-12, X2 (b): confirming the Telegram settings ---------
+
+    fn telegram() -> TelegramConfig {
+        toml::from_str("bot_token_secret = \"tg_bot_token\"\nchat_id = 123456789\n").unwrap()
+    }
+
+    fn telegram_state(exec: &ActionExecutor, tg: &TelegramConfig, scope: &Scope) -> Confirmation {
+        stamp::telegram_state(exec.keychain.as_ref(), tg, scope).unwrap()
+    }
+
+    /// A desktop prompt that cannot be shown (no session bus, no display).
+    struct NoDesktop;
+
+    #[async_trait::async_trait]
+    impl mcp_warden_core::approval::ApprovalTransport for NoDesktop {
+        async fn request(
+            &self,
+            _req: mcp_warden_core::approval::ApprovalRequest,
+        ) -> Result<ApprovalDecision> {
+            Err(WardenError::Executor(
+                "org.freedesktop.DBus.Error.ServiceUnknown".into(),
+            ))
+        }
+    }
+
+    fn exec_without_desktop() -> (ActionExecutor, tempfile::TempDir) {
+        let dir = tempfile::tempdir().unwrap();
+        let exec = ActionExecutor::new(
+            CountingKeychain::with(&[]),
+            Arc::new(NoDesktop),
+            None,
+            Arc::new(LocalSqlite::open(&dir.path().join("audit.db")).unwrap()),
+        );
+        (exec, dir)
+    }
+
+    #[tokio::test]
+    async fn audit_2026_12_x2b_confirming_telegram_asks_names_the_chat_and_stamps() {
+        let (exec, approval, dir) = exec(ApprovalDecision::Approved);
+        let scope = scope(&dir);
+        let tg = telegram();
+        assert_eq!(telegram_state(&exec, &tg, &scope), Confirmation::Missing);
+        assert_eq!(
+            confirm_telegram(&exec, &tg, &scope, false).await.unwrap(),
+            TelegramConfirmed::Approved
+        );
+        assert_eq!(telegram_state(&exec, &tg, &scope), Confirmation::Confirmed);
+        let shown = approval.shown.lock().unwrap();
+        assert_eq!(shown.len(), 1);
+        assert_eq!(
+            shown[0].summary,
+            format!(
+                "Send every approval prompt to Telegram chat 123456789, through the bot whose \
+                 token is in keychain entry 'tg_bot_token' — config dir {}",
+                scope.dir().display()
+            )
+        );
+        let e = &exec.audit.recent(1).unwrap()[0];
+        assert_eq!(e.action, "confirm_telegram");
+        assert_eq!(
+            e.decision,
+            Some(mcp_warden_core::audit::AuditDecision::Approved)
+        );
+    }
+
+    /// The prompt says what else the section changes: the timeout, and a
+    /// local prompt after a Telegram timeout.
+    #[test]
+    fn the_telegram_prompt_names_the_timeout_and_the_desktop_fallback() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut tg = telegram();
+        tg.timeout_seconds = Some(300);
+        tg.desktop_fallback = true;
+        let summary = telegram_summary(&tg, &scope(&dir));
+        assert!(summary.contains("timeout 300 s"), "{summary}");
+        assert!(
+            summary.contains("the desktop prompt after a Telegram timeout"),
+            "{summary}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_denied_or_unanswered_telegram_confirmation_stamps_nothing() {
+        for decision in [ApprovalDecision::Denied, ApprovalDecision::Timeout] {
+            for without_desktop in [false, true] {
+                let (exec, _approval, dir) = exec(decision);
+                let tg = telegram();
+                assert!(
+                    confirm_telegram(&exec, &tg, &scope(&dir), without_desktop)
+                        .await
+                        .is_err()
+                );
+                assert_eq!(
+                    telegram_state(&exec, &tg, &scope(&dir)),
+                    Confirmation::Missing,
+                    "{decision:?}, --without-desktop {without_desktop}"
+                );
+            }
+        }
+    }
+
+    /// Linux without a desktop session: the notification cannot be shown.
+    /// Without `--without-desktop` nothing is stamped; with it the settings
+    /// are stamped on trust — only after the prompt failed to show — and
+    /// the audit log says so.
+    #[tokio::test]
+    async fn audit_2026_12_x2b_without_desktop_stamps_only_after_the_prompt_failed() {
+        let (exec, dir) = exec_without_desktop();
+        let tg = telegram();
+        let err = confirm_telegram(&exec, &tg, &scope(&dir), false)
+            .await
+            .unwrap_err();
+        assert!(crate::executor::prompt_not_shown(&err), "{err}");
+        assert_eq!(
+            telegram_state(&exec, &tg, &scope(&dir)),
+            Confirmation::Missing
+        );
+
+        assert_eq!(
+            confirm_telegram(&exec, &tg, &scope(&dir), true)
+                .await
+                .unwrap(),
+            TelegramConfirmed::OnTrust
+        );
+        assert_eq!(
+            telegram_state(&exec, &tg, &scope(&dir)),
+            Confirmation::Confirmed
+        );
+        use mcp_warden_core::audit::AuditDecision;
+        let events = exec.audit.recent(2).unwrap();
+        let decisions: Vec<_> = events
+            .iter()
+            .map(|e| (e.action.as_str(), e.decision))
+            .collect();
+        assert!(
+            decisions.contains(&("confirm_telegram", Some(AuditDecision::Failed))),
+            "{decisions:?}"
+        );
+        let on_trust = events
+            .iter()
+            .find(|e| e.decision == Some(AuditDecision::Auto))
+            .expect("the stamp on trust is audited");
+        assert_eq!(on_trust.action, "confirm_telegram");
+        assert!(
+            on_trust.summary.contains("--without-desktop"),
+            "{on_trust:?}"
         );
     }
 }
