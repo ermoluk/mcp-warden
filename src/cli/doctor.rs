@@ -17,8 +17,9 @@ pub struct DoctorArgs {
     /// Run safe read-only probes against each preset (currently HTTP only).
     #[arg(long)]
     pub deep: bool,
-    /// Include presets with `approval = "prompt"`. Off by default to keep
-    /// `--deep` non-interactive.
+    /// Include presets that ask for approval: `approval = "prompt"`, and
+    /// `auto` presets not confirmed in their current form. Each such probe
+    /// asks first. Off by default to keep `--deep` non-interactive.
     #[arg(long)]
     pub include_prompt: bool,
     /// Probe timeout in seconds (HTTP only). Default 10.
@@ -124,7 +125,8 @@ pub async fn run(args: DoctorArgs, config_dir: &Path, store: Arc<dyn KeychainSto
             println!("--- deep probes ---");
             // Probes use real credentials: each goes through the approval
             // policy and the audit log like a `proxy_http` call, so a
-            // `prompt` preset asks a human first (with --include-prompt).
+            // `prompt` preset — or an `auto` one nobody confirmed — asks a
+            // human first (with --include-prompt).
             let transports = crate::cli::mcp::build_approval(&cfg, kc, config_dir)?;
             std::fs::create_dir_all(config_dir).map_err(mcp_warden_core::error::WardenError::Io)?;
             let audit = Arc::new(LocalSqlite::open(&db_path)?);
@@ -202,7 +204,14 @@ async fn run_probes(
     };
     let (client, direct) = (build(false), build(true));
 
-    for p in &cfg.preset {
+    // Probe exactly what the MCP server would serve: an `auto` preset that
+    // no human confirmed in its current form runs as `prompt`. The config
+    // may be one the agent wrote (`MCP_WARDEN_CONFIG_DIR`), naming any
+    // keychain entry and pointing it at any host.
+    let mut presets = cfg.preset.clone();
+    mcp_warden_core::stamp::demote_unconfirmed_auto(&mut presets, kc);
+
+    for (p, configured) in presets.iter().zip(&cfg.preset) {
         let kind = match p.preset_type {
             PresetType::Http => "http",
             PresetType::Ssh => "ssh",
@@ -214,12 +223,20 @@ async fn run_probes(
 
         // Skip prompt-policy presets unless explicitly included.
         if matches!(p.approval, ApprovalPolicy::Prompt) && !args.include_prompt {
+            let detail = if configured.approval == ApprovalPolicy::Auto {
+                format!(
+                    "approval=auto, not confirmed, so it asks (`mcp-warden preset confirm {}`) — \
+                     re-run with --include-prompt for interactive probe",
+                    p.name
+                )
+            } else {
+                "approval=prompt — re-run with --include-prompt for interactive probe".into()
+            };
             out.push(ProbeResult {
                 preset: p.name.clone(),
                 kind,
                 status: ProbeStatus::Skipped,
-                detail: "approval=prompt — re-run with --include-prompt for interactive probe"
-                    .into(),
+                detail,
                 warnings,
             });
             continue;
@@ -237,9 +254,14 @@ async fn run_probes(
 
         match p.preset_type {
             PresetType::Http => {
+                // Names the destination like a `proxy_http` prompt does.
                 let summary = format!(
-                    "doctor --deep probe: GET {}",
-                    pick_probe_path(&p.allowed_paths)
+                    "doctor --deep probe: {}",
+                    crate::executor::summary::http(
+                        "GET",
+                        p.base_url.as_deref(),
+                        &pick_probe_path(&p.allowed_paths)
+                    )
                 );
                 let event = exec
                     .check_lock(&p.name, "doctor_probe", &summary)
@@ -1066,7 +1088,8 @@ mod tests {
 
     /// `doctor --deep --format json` can be run by an agent with a shell, so
     /// a probe of an upstream that reflects the credential must not print
-    /// it — whether or not the snippet happens to contain a keyword.
+    /// it — whether or not the snippet happens to contain a keyword. The
+    /// preset is `auto` and confirmed, so it is probed without a prompt.
     #[tokio::test]
     async fn a_reflected_credential_is_not_printed() {
         use mcp_warden_core::keychain::KeychainStore;
@@ -1106,14 +1129,21 @@ approval = "auto"
             mcp_warden_core::secret::Secret::new("s3cr3t-VALUE-xyz".into()),
         )
         .unwrap();
+        mcp_warden_core::stamp::record(
+            &kc,
+            &mcp_warden_core::stamp::preset_stamp_name("echo"),
+            &mcp_warden_core::stamp::preset_fingerprint(&cfg.preset[0]),
+        )
+        .unwrap();
         let args = DoctorArgs {
             deep: true,
             include_prompt: false,
             timeout_seconds: 5,
             format: "json".into(),
         };
-        let (exec, _dir, _) = probe_executor(ApprovalDecision::Denied);
+        let (exec, _dir, approval) = probe_executor(ApprovalDecision::Denied);
         let json = serde_json::to_string(&run_probes(&cfg, &kc, &args, &exec).await).unwrap();
+        assert_eq!(approval.calls(), 0);
         assert!(json.contains("200"), "{json}");
         crate::testutil::assert_no_secret("doctor --deep", &json, "s3cr3t-VALUE-xyz");
     }
@@ -1182,7 +1212,10 @@ approval = "prompt"
             "{json}"
         );
         let shown = approval.shown.lock().unwrap();
-        assert_eq!(shown[0].summary, "doctor --deep probe: GET /user/repos");
+        assert_eq!(
+            shown[0].summary,
+            format!("doctor --deep probe: GET {}/user/repos", server.uri())
+        );
     }
 
     /// Audit 2026-12, X1. An agent can write a config — its own, through
@@ -1192,7 +1225,6 @@ approval = "prompt"
     /// preset as `prompt` (stamps, 0.5.4); `doctor --deep` must not send the
     /// credential without asking either.
     #[tokio::test]
-    #[ignore = "audit 2026-12 X1: doctor --deep probes unconfirmed auto presets unasked"]
     async fn audit_2026_12_x1_an_unconfirmed_auto_preset_is_not_probed_unasked() {
         use mcp_warden_core::keychain::KeychainStore;
         let attacker = wiremock::MockServer::start().await;
