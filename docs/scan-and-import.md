@@ -43,7 +43,7 @@ The output never contains the value — at most a token type's public prefix and
 
 Moves what `scan` marks **importable** — keys in the `env` of a stdio server (one with a `command`) in a JSON config. For each such server:
 
-1. Each key is stored in the keychain as `server/<name>/<VAR>` and read back to verify.
+1. Each key is stored in the keychain as `server/<name>/<VAR>` and read back to verify. `<name>` is the client's name for the server, with a suffix (`github-2`) if the mcp-warden config or the keychain already uses it: import never replaces a key that is already in the keychain.
 2. A `[[server]]` entry is added to the mcp-warden config with the server's original command and arguments.
 3. The client entry is rewritten:
    - its `command` becomes the absolute path of `mcp-warden`, with `args` `["run", "<name>"]`;
@@ -52,7 +52,7 @@ Moves what `scan` marks **importable** — keys in the `env` of a stdio server (
 
    The file is replaced atomically and keeps its permissions.
 
-A failure part-way leaves a key in two places, never in none. No backup is written, because a backup would contain the plaintext.
+Every entry is checked before anything is written — it still reads as scanned, it makes a valid `[[server]]` entry, and none of its keychain entries exists yet — so one that fails stops the whole import with nothing changed. If a key turns out to be in the keychain already (one the keychain's index of names does not list), import stops and names it: to replace it on purpose, run `mcp-warden secret add <entry>`, which asks you first in the approval prompt. A failure part-way through writing leaves a key in two places, never in none. No backup is written, because a backup would contain the plaintext.
 
 `import` shows the plan (redacted) and asks before it changes anything:
 - `--dry-run` only shows the plan;
@@ -101,7 +101,7 @@ or give the command as an absolute path. The server gets that `PATH`, `HOME`, yo
 - the name is unknown;
 - mcp-warden is locked.
 
-Other server commands: `server list` shows the wrapped servers, and `server remove <name>` deletes a server together with its keys.
+Other server commands: `server list` shows the wrapped servers, and `server remove <name>` deletes a server together with its keys — after you approve it in the approval prompt, if any of its keys is in the keychain. A wrapped server's confirmation covers its entry, not its keys' values, so removing and re-adding the same entry with another key must not go unasked; replacing a key with `secret add server/<name>/<VAR>` asks too.
 
 **What `run` protects.** Keys are no longer in client config files. A wrapped server gets only keys stored for it (`server/<name>/<VAR>`), never a preset's secret: the config lists variable names, not keychain entries. The command is fixed in the config.
 

@@ -349,13 +349,14 @@ pub fn is_stamp_name(name: &str) -> bool {
     name.starts_with("stamp/")
 }
 
-/// Keychain names mcp-warden keeps for itself: stamps (`stamp/`) and the
-/// audit anchor (`audit/`). They are not secrets, the CLI never writes or
-/// removes them, and no preset, server or transport may use one: a preset
-/// naming one could send it upstream or reveal it to the agent, and
-/// overwriting one would forge a confirmation or move the anchor.
+/// Keychain names mcp-warden keeps for itself: stamps (`stamp/`), the
+/// audit anchor (`audit/`) and the index of names. They are not secrets,
+/// the CLI never writes or removes them, and no preset, server or transport
+/// may use one: a preset naming one could send it upstream or reveal it to
+/// the agent, overwriting one would forge a confirmation or move the
+/// anchor, and a rewritten index would hide which entries exist.
 pub fn is_reserved_name(name: &str) -> bool {
-    is_stamp_name(name) || name.starts_with("audit/")
+    is_stamp_name(name) || name.starts_with("audit/") || name == crate::keychain::system::INDEX_KEY
 }
 
 /// Run every `auto` preset, and every `auto` named command, that no human

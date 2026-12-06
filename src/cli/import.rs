@@ -84,11 +84,17 @@ pub(crate) fn import(
         return Ok(());
     }
     let mut cfg = server::load(config_path)?;
+    // A name whose keys are in the keychain is taken, like one in the
+    // config: with an empty config dir the agent could otherwise write its
+    // key over a live server's (audit 2026-12, X9).
+    let stored = kc.list_names()?;
     let mut planned = Vec::new();
     for m in &moves {
-        let name = free_name(&cfg, m.client_name, &planned);
+        let name = free_name(&cfg, m.client_name, &planned, &stored);
         planned.push(name);
     }
+    // Every entry is checked before anything is written.
+    check(&moves, &planned, &cfg, kc)?;
 
     let mut plan = String::from("Will move these keys into the keychain:\n");
     for (m, name) in moves.iter().zip(&planned) {
@@ -120,6 +126,8 @@ pub(crate) fn import(
         eprintln!("Nothing changed.");
         return Ok(());
     }
+    // The plan may have waited a while for its answer.
+    check(&moves, &planned, &cfg, kc)?;
 
     for (m, name) in moves.iter().zip(&planned) {
         move_server(m, name, &mut cfg, config_path, kc, exe)?;
@@ -156,11 +164,13 @@ fn group(findings: &[Finding]) -> Vec<Move<'_>> {
 }
 
 /// A `[[server]]` name for the client's entry: its name made safe, with a
-/// suffix if the config (or this run) already uses it.
+/// suffix if the config or this run already uses it, or the keychain holds
+/// entries under it (`stored`, the index of names).
 fn free_name(
     cfg: &mcp_warden_core::config::Config,
     client_name: &str,
     planned: &[String],
+    stored: &[String],
 ) -> String {
     let base: String = client_name
         .chars()
@@ -177,7 +187,12 @@ fn free_name(
     } else {
         base
     };
-    let taken = |n: &str| cfg.find_server(n).is_some() || planned.iter().any(|p| p == n);
+    let in_keychain = |n: &str| {
+        let prefix = format!("server/{n}/");
+        stored.iter().any(|e| e.starts_with(&prefix))
+    };
+    let taken =
+        |n: &str| cfg.find_server(n).is_some() || planned.iter().any(|p| p == n) || in_keychain(n);
     if !taken(&base) {
         return base;
     }
@@ -187,8 +202,91 @@ fn free_name(
         .expect("an unused name exists")
 }
 
+/// Check every move before anything is written (audit 2026-12, X9): each
+/// client entry still reads as scanned, the `[[server]]` entries it adds
+/// are valid together with the config's, and none of their keychain
+/// entries exists — import never replaces a key, even one the index of
+/// names misses. Any failure stops the whole import.
+fn check(
+    moves: &[Move],
+    planned: &[String],
+    cfg: &mcp_warden_core::config::Config,
+    kc: &dyn KeychainStore,
+) -> Result<()> {
+    let mut probe = cfg.clone();
+    for (m, name) in moves.iter().zip(planned) {
+        let (_, mut doc) = read(m)?;
+        let entry = entry_mut(&mut doc, m.server_path).ok_or_else(|| changed(m))?;
+        probe.server.push(wrapped(m, name, entry)?);
+    }
+    probe.validate_servers()?;
+    for s in &probe.server[cfg.server.len()..] {
+        for var in &s.env {
+            refuse_existing(kc, &s.secret_name(var))?;
+        }
+    }
+    Ok(())
+}
+
+/// The client config `m` is in: its real path and its JSON.
+fn read(m: &Move) -> Result<(PathBuf, Value)> {
+    let real = std::fs::canonicalize(m.file).map_err(WardenError::Io)?;
+    let raw = std::fs::read_to_string(&real).map_err(WardenError::Io)?;
+    let doc = serde_json::from_str(&raw)
+        .map_err(|e| WardenError::Config(format!("{}: {e}", m.file.display())))?;
+    Ok((real, doc))
+}
+
+fn changed(m: &Move) -> WardenError {
+    WardenError::Config(format!("{} changed since the scan", m.file.display()))
+}
+
+/// The `[[server]]` entry `name` for the client entry `entry` of `m`; every
+/// variable `m` moves must still hold a string there.
+fn wrapped(m: &Move, name: &str, entry: &Value) -> Result<WrappedServer> {
+    let vars: Vec<String> = m
+        .findings
+        .iter()
+        .map(|f| f.import.as_ref().expect("grouped importable").var.clone())
+        .collect();
+    if vars.iter().any(|var| entry["env"][var].as_str().is_none()) {
+        return Err(changed(m));
+    }
+    Ok(WrappedServer {
+        name: name.to_string(),
+        command: entry["command"].as_str().unwrap_or_default().to_string(),
+        args: entry["args"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|a| a.as_str().map(str::to_string))
+            .collect(),
+        env: vars,
+        path: None,
+    })
+}
+
+/// Import writes only keychain entries that do not exist yet, and never
+/// one of mcp-warden's own.
+fn refuse_existing(kc: &dyn KeychainStore, entry: &str) -> Result<()> {
+    if mcp_warden_core::stamp::is_reserved_name(entry) {
+        return Err(WardenError::Validation(format!(
+            "'{entry}' is reserved for mcp-warden's own records"
+        )));
+    }
+    if kc.get(entry)?.is_some() {
+        return Err(WardenError::Validation(format!(
+            "keychain entry '{entry}' already exists, and import never replaces a key; to \
+             replace it on purpose, run `mcp-warden secret add {entry}` (it asks first)"
+        )));
+    }
+    Ok(())
+}
+
 /// Keychain first (verified), then the warden config, then the client
 /// config — so a failure part-way leaves the key in two places, never none.
+/// The entry is checked again first, as it reads now: valid, and with no
+/// key of its own in the keychain yet.
 fn move_server(
     m: &Move,
     name: &str,
@@ -197,38 +295,19 @@ fn move_server(
     kc: &dyn KeychainStore,
     exe: &str,
 ) -> Result<()> {
-    let real = std::fs::canonicalize(m.file).map_err(WardenError::Io)?;
-    let raw = std::fs::read_to_string(&real).map_err(WardenError::Io)?;
-    let mut doc: Value = serde_json::from_str(&raw)
-        .map_err(|e| WardenError::Config(format!("{}: {e}", m.file.display())))?;
-    let entry = entry_mut(&mut doc, m.server_path).ok_or_else(|| {
-        WardenError::Config(format!("{} changed since the scan", m.file.display()))
-    })?;
-
-    let command = entry["command"].as_str().unwrap_or_default().to_string();
-    let args: Vec<String> = entry["args"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .filter_map(|a| a.as_str().map(str::to_string))
-        .collect();
-    let vars: Vec<String> = m
-        .findings
-        .iter()
-        .map(|f| f.import.as_ref().expect("grouped importable").var.clone())
-        .collect();
-    let server = WrappedServer {
-        name: name.to_string(),
-        command,
-        args,
-        env: vars.clone(),
-        path: None,
-    };
+    let (real, mut doc) = read(m)?;
+    let entry = entry_mut(&mut doc, m.server_path).ok_or_else(|| changed(m))?;
+    let server = wrapped(m, name, entry)?;
+    let mut probe = cfg.clone();
+    probe.server.push(server.clone());
+    probe.validate_servers()?;
+    for var in &server.env {
+        refuse_existing(kc, &server.secret_name(var))?;
+    }
+    let vars = server.env.clone();
 
     for var in &vars {
-        let value = entry["env"][var].as_str().ok_or_else(|| {
-            WardenError::Config(format!("{} changed since the scan", m.file.display()))
-        })?;
+        let value = entry["env"][var].as_str().ok_or_else(|| changed(m))?;
         let secret_name = server.secret_name(var);
         kc.set(&secret_name, Secret::new(value.to_string()))?;
         let stored = kc.get(&secret_name)?;
@@ -240,7 +319,6 @@ fn move_server(
     }
 
     cfg.server.push(server);
-    cfg.validate_servers()?;
     server::save(config_path, cfg)?;
 
     if let Some(env) = entry.get_mut("env").and_then(Value::as_object_mut) {
@@ -461,6 +539,126 @@ mod tests {
             v["mcpServers"]["github"]["args"],
             serde_json::json!(["run", "github-2"])
         );
+    }
+
+    /// Audit 2026-12, X9: with an empty config dir (`MCP_WARDEN_CONFIG_DIR`
+    /// pointed at a fresh one) the config knows no `github` server, so
+    /// import wrote the agent's key over a live `server/github/<VAR>`, and
+    /// that server's next `run` started with it unasked. A name whose
+    /// entries are in the keychain is taken, like one in the config.
+    #[test]
+    fn audit_2026_12_x9_import_never_replaces_a_key_in_the_keychain() {
+        let fx = Fixture::new();
+        let kc = InMemoryKeychain::new();
+        let live = "server/github/GITHUB_PERSONAL_ACCESS_TOKEN";
+        kc.set(live, Secret::new("the live key".into())).unwrap();
+        import(
+            &fx.findings(),
+            &fx.config(),
+            &kc,
+            "/x",
+            None,
+            false,
+            &|_| Ok(true),
+        )
+        .unwrap();
+        assert_eq!(kc.get(live).unwrap().unwrap().expose(), "the live key");
+        assert_eq!(
+            kc.get("server/github-2/GITHUB_PERSONAL_ACCESS_TOKEN")
+                .unwrap()
+                .unwrap()
+                .expose(),
+            fx.token
+        );
+        let v: Value = serde_json::from_str(&fx.mcp_json()).unwrap();
+        assert_eq!(
+            v["mcpServers"]["github"]["args"],
+            serde_json::json!(["run", "github-2"])
+        );
+    }
+
+    /// A keychain whose index of names is missing an entry it holds: only
+    /// reading the entry finds it.
+    struct Unlisted(InMemoryKeychain);
+
+    impl KeychainStore for Unlisted {
+        fn set(&self, name: &str, value: Secret) -> Result<()> {
+            self.0.set(name, value)
+        }
+        fn get(&self, name: &str) -> Result<Option<Secret>> {
+            self.0.get(name)
+        }
+        fn delete(&self, name: &str) -> Result<()> {
+            self.0.delete(name)
+        }
+        fn list_names(&self) -> Result<Vec<String>> {
+            Ok(Vec::new())
+        }
+    }
+
+    /// An entry the index does not list is still never replaced: the
+    /// import stops before it writes anything, and says how to replace a
+    /// key on purpose.
+    #[test]
+    fn a_key_missing_from_the_index_stops_the_import_before_any_write() {
+        let fx = Fixture::new();
+        let before = fx.mcp_json();
+        let kc = Unlisted(InMemoryKeychain::new());
+        let live = "server/github/GITHUB_PERSONAL_ACCESS_TOKEN";
+        kc.set(live, Secret::new("the live key".into())).unwrap();
+        let err = import(
+            &fx.findings(),
+            &fx.config(),
+            &kc,
+            "/x",
+            None,
+            false,
+            &|_| Ok(true),
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains(live), "{err}");
+        assert!(err.contains("mcp-warden secret add"), "{err}");
+        assert_eq!(kc.get(live).unwrap().unwrap().expose(), "the live key");
+        assert_eq!(fx.mcp_json(), before);
+        assert!(!fx.config().exists());
+    }
+
+    /// Every entry is checked before anything is written: one that cannot
+    /// be a valid `[[server]]` (here a variable name no environment takes)
+    /// stops the whole import, the valid one before it included. Before,
+    /// the first server was moved and the bad one's key stored before the
+    /// check refused it.
+    #[test]
+    fn audit_2026_12_x9_an_invalid_entry_stops_the_import_before_any_write() {
+        let fx = Fixture::new();
+        let mut mcp: Value = serde_json::from_str(&fx.mcp_json()).unwrap();
+        mcp["mcpServers"]["bad"] = serde_json::json!({
+            "command": "npx",
+            "env": { "BAD-VAR": fake(&["gh", "p_"].concat(), 36) }
+        });
+        std::fs::write(
+            fx.project.path().join(".mcp.json"),
+            serde_json::to_string_pretty(&mcp).unwrap(),
+        )
+        .unwrap();
+        let before = fx.mcp_json();
+        let kc = InMemoryKeychain::new();
+        let err = import(
+            &fx.findings(),
+            &fx.config(),
+            &kc,
+            "/x",
+            None,
+            false,
+            &|_| Ok(true),
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("BAD-VAR"), "{err}");
+        assert!(kc.list_names().unwrap().is_empty(), "no key was stored");
+        assert_eq!(fx.mcp_json(), before);
+        assert!(!fx.config().exists());
     }
 
     #[test]

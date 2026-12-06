@@ -4,7 +4,10 @@ use crate::secret::Secret;
 use std::sync::{Arc, Once};
 
 const SERVICE: &str = "mcp-warden";
-const INDEX_KEY: &str = "__mcp_warden_index__";
+/// The entry that lists the names of all the others (the OS stores cannot
+/// enumerate a service's entries portably). Reserved: the CLI never writes
+/// or removes it (`stamp::is_reserved_name`).
+pub const INDEX_KEY: &str = "__mcp_warden_index__";
 const SEPARATOR: char = '\u{1f}';
 
 static INIT: Once = Once::new();

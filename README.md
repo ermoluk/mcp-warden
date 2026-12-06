@@ -129,9 +129,9 @@ mcp-warden run github               # what the rewired entry runs: the server, w
 | Command                                    | Description                                              |
 |--------------------------------------------|----------------------------------------------------------|
 | `mcp-warden init`                          | Create the config directory and a template config        |
-| `mcp-warden secret add <name>`             | Store a secret (value read from stdin, never argv)       |
+| `mcp-warden secret add <name>`             | Store a secret (value read from stdin, never argv); replacing one that exists asks first in the approval prompt |
 | `mcp-warden secret list`                   | List secret names (never values)                         |
-| `mcp-warden secret remove <name>`          | Delete a secret from the keychain                        |
+| `mcp-warden secret remove <name>`          | Delete a secret from the keychain, after you approve it in the approval prompt |
 | `mcp-warden preset add <name> ...`         | Define a preset (`--confirm-auto` required for `auto`, then an approval prompt confirms it) |
 | `mcp-warden preset confirm [name]...`      | Confirm `auto` presets through the approval prompt; an edited `auto` preset asks until confirmed again, and a confirmation holds only in the config dir it was made in |
 | `mcp-warden preset list`                   | Show all presets                                         |

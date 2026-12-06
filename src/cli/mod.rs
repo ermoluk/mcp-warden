@@ -34,7 +34,8 @@ pub struct Cli {
 pub enum Command {
     /// First-run setup — create the config directory and a template config file.
     Init,
-    /// Manage secrets stored in the OS keychain.
+    /// Manage secrets stored in the OS keychain. Replacing or removing one
+    /// that exists asks a human in the approval prompt first.
     Secret {
         #[command(subcommand)]
         cmd: secret::SecretCmd,

@@ -72,7 +72,7 @@ fn executor_with(
 }
 
 /// The config dir whose `config.toml` is `config_path`.
-fn config_dir_of(config_path: &Path) -> &Path {
+pub(crate) fn config_dir_of(config_path: &Path) -> &Path {
     config_path
         .parent()
         .filter(|d| !d.as_os_str().is_empty())
@@ -394,8 +394,10 @@ fn describe(p: &Preset) -> String {
     format!("{policy}, secret {secret} → {destination}{token_via}, allows {allows}{until}")
 }
 
-/// The prompt reads "confirm_preset → mcp-warden" / "confirm_server → mcp-warden".
-fn prompt_preset() -> Preset {
+/// The prompt reads "confirm_preset → mcp-warden" / "confirm_server →
+/// mcp-warden" (and "replace_secret", "remove_secret", "remove_server" for
+/// the keychain changes the CLI asks about).
+pub(crate) fn prompt_preset() -> Preset {
     toml::from_str(
         r#"
         name = "mcp-warden"

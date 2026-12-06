@@ -247,7 +247,8 @@ enum Asking {
     Call,
     /// A confirmation that lasts or lifts a protection — a stamp (`preset
     /// confirm`, an `auto` set from the CLI, the first `run` of a wrapped
-    /// server) or `unlock`. Never asked in the terminal.
+    /// server), replacing or removing a keychain entry that exists, or
+    /// `unlock`. Never asked in the terminal.
     Confirmation,
     /// `approval telegram-confirm`: the desktop prompt only. Never
     /// Telegram, whose bot and chat are what is being confirmed, and never
@@ -499,9 +500,10 @@ fn confirmation_plan((primary, fallback): (Kind, Option<Kind>)) -> Result<(Kind,
     if primary == Kind::Tui {
         return Err(WardenError::Validation(
             "a terminal prompt can be answered by whatever holds the terminal — the agent \
-             included — so it never confirms a preset, a wrapped server or an unlock; unset \
-             MCP_WARDEN_APPROVAL_TRANSPORT to use the desktop prompt, or configure \
-             [approval.telegram] and confirm it (`mcp-warden approval telegram-confirm`)"
+             included — so it never confirms a preset, a wrapped server, a keychain change or \
+             an unlock; unset MCP_WARDEN_APPROVAL_TRANSPORT to use the desktop prompt, or \
+             configure [approval.telegram] and confirm it (`mcp-warden approval \
+             telegram-confirm`)"
                 .into(),
         ));
     }

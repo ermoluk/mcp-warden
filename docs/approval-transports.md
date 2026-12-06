@@ -85,8 +85,11 @@ approvals.
 Some prompts come from the CLI and outlast the call: `preset confirm` (and
 the confirmation that follows when `preset add`, `preset add-query`, `preset
 grant` or `approval … auto --confirm-auto` leaves a preset `auto`), the
-first `run` of a wrapped server, and `unlock`. They create lasting trust or
-lift the kill switch, so on every platform they ask only through the
+first `run` of a wrapped server, replacing or removing a keychain entry that
+exists (`secret add` of a name already stored, `secret remove`, `server
+remove` of a server whose keys are stored), and `unlock`. They create
+lasting trust, change what a credential is, or lift the kill switch, so on
+every platform they ask only through the
 desktop prompt or a confirmed Telegram (`approval telegram-confirm` asks
 through the desktop prompt alone), never the TUI: the Linux terminal
 fallback is skipped (an unanswered prompt stays a timeout), and with

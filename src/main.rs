@@ -19,7 +19,9 @@ async fn main() -> anyhow::Result<()> {
     let audit_db = config_dir.join("audit.db");
     match args.command {
         cli::Command::Init => cli::init::run(&config_dir)?,
-        cli::Command::Secret { cmd } => cli::secret::run(cmd, store.as_ref())?,
+        cli::Command::Secret { cmd } => {
+            cli::secret::run(cmd, &config_dir, account_dir, store).await?
+        }
         cli::Command::Preset { cmd } => {
             cli::preset::run(cmd, &config_path, account_dir, store).await?
         }
@@ -56,7 +58,9 @@ async fn main() -> anyhow::Result<()> {
             let audit = mcp_warden_core::audit::sqlite_sink::LocalSqlite::open(&audit_db)?;
             cli::run::run(&name, &config_dir, account_dir, store, &audit).await?
         }
-        cli::Command::Server { cmd } => cli::server::run(cmd, &config_path, store.as_ref())?,
+        cli::Command::Server { cmd } => {
+            cli::server::run(cmd, &config_path, account_dir, store).await?
+        }
         cli::Command::Scan(args) => cli::scan::run(args)?,
         cli::Command::Import(args) => cli::import::run(args, &config_path, store.as_ref())?,
     }
