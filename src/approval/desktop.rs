@@ -15,7 +15,13 @@ pub struct DesktopApproval;
 
 /// The most characters of the summary the notification shows; a longer call
 /// is refused before it is asked (`ApprovalTransport::max_summary_chars`).
-const MAX_SUMMARY_CHARS: usize = 240;
+/// The same as the dialogs and the TUI: at 240, the first launch of a
+/// wrapped server (full program path, args, keys, `PATH`) or the
+/// confirmation of a preset with a few allowed paths would not fit, and on
+/// Linux without Telegram the notification is the only prompt that may
+/// confirm them. Some notification daemons collapse a long body until it is
+/// expanded (threat model R1).
+const MAX_SUMMARY_CHARS: usize = 480;
 
 /// The notification's body, built from sanitised parts.
 fn body(req: &ApprovalRequest) -> String {

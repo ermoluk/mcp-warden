@@ -58,15 +58,16 @@ yourself in a terminal on Linux.
 
 Each transport shows the call's summary — the command line, the method and
 URL, the sftp paths — up to a fixed number of characters: 480 in the macOS
-and Windows dialogs and the TUI, 240 in the Linux notification, 600 on
-Telegram. A call whose summary is longer than the prompt can show is refused
+and Windows dialogs, the TUI and the Linux notification, 600 on Telegram.
+(Some Linux notification daemons collapse a long body until you expand it:
+read the whole notification before you press Approve.) A call whose summary is longer than the prompt can show is refused
 before anyone is asked, audited as `refused`, and the agent is told to split
 it into shorter calls. With a fallback the smaller of the two limits holds,
 since either may end up asking. Invisible characters count at the length of
 the `\u{XXXX}` escape the prompt shows for them. Calls that ask nobody —
 `auto`, `deny`, or a call inside an approval window — are not affected;
-`get_secret_for_env`, confirmations (a large preset may not fit the Linux
-notification) and `unlock` are. Up to v0.6.1 the summary was cut at that
+`get_secret_for_env`, confirmations (a very large preset or a wrapped server with a long
+`path` may not fit) and `unlock` are. Up to v0.6.1 the summary was cut at that
 length without a marker, so a long command could put a harmless start in
 view and run its end unseen.
 

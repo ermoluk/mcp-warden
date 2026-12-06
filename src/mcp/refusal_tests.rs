@@ -498,7 +498,8 @@ async fn the_prompt_names_the_destination_host() {
 /// command may be up to 1024 bytes, but every transport cuts the summary
 /// (`sanitise_for_prompt`) with no marker: 480 characters in the macOS /
 /// Windows dialog and the TUI (`approval/dialog.rs`, `tui.rs`), 240 in the
-/// Linux notification (`desktop.rs`), 600 on Telegram (`telegram.rs`). An
+/// Linux notification (`desktop.rs`, 480 since), 600 on Telegram
+/// (`telegram.rs`). An
 /// agent puts a harmless start in view and the part that matters after it.
 /// Either the prompt shows all of it, or the call is refused unasked.
 #[tokio::test]
