@@ -496,6 +496,24 @@ mod tests {
         }
     }
 
+    /// Audit 2026-12, X2. Whoever starts the process chooses its
+    /// environment (T11), and a terminal prompt answers to whoever holds the
+    /// terminal: an agent runs `script -q /dev/null mcp-warden unlock` (or
+    /// `preset confirm`, or a first `run`) and types `y`. So the environment
+    /// alone must not turn a confirmation into a prompt the agent can answer
+    /// — on macOS that replaced the native dialog outright.
+    #[test]
+    #[ignore = "audit 2026-12 X2: MCP_WARDEN_APPROVAL_TRANSPORT=tui hands confirmations to the caller's terminal"]
+    fn audit_2026_12_x2_the_environment_cannot_pick_a_prompt_the_agent_can_answer() {
+        for (native_dialog, stderr_is_tty) in [(MAC, PIPE), (MAC, TTY)] {
+            assert_ne!(
+                plan(Some("tui"), None, native_dialog, stderr_is_tty).0,
+                Kind::Tui,
+                "native dialog {native_dialog}, stderr tty {stderr_is_tty}"
+            );
+        }
+    }
+
     #[test]
     fn unknown_env_value_means_desktop_without_telegram() {
         assert_eq!(plan(Some("pigeon"), None, MAC, PIPE), (Kind::Desktop, None));
