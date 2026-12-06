@@ -69,6 +69,10 @@ impl ApprovalTransport for OsascriptApproval {
             .args(dialog_args(&req, window.as_deref()));
         dialog::run(cmd, "osascript", &req, self.grace, window.as_deref()).await
     }
+
+    fn max_summary_chars(&self) -> usize {
+        dialog::MAX_SUMMARY_CHARS
+    }
 }
 
 /// Arguments for `osascript`: the script as `-e` lines, then its `argv`.

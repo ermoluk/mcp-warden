@@ -168,7 +168,8 @@ params.path = { type = "path", pattern = "/srv/app/uploads/[a-z0-9._-]+" }
   command over 1024 bytes, an undeclared or unused parameter, or a bad pattern
   stops the server with the preset and command named.
 - **Approval.** A command may set its own `approval`; the window is per
-  command (`ssh_run:tail_log`), and the prompt shows the full command line. A
+  command (`ssh_run:tail_log`), and the prompt shows the full command line —
+  a call too long to show in full is refused before anyone is asked. A
   command's `auto` needs `mcp-warden approval deploy auto --command tail_log
   --confirm-auto` and counts only once the preset is confirmed.
 - **Try it first.** `mcp-warden preset test deploy --run tail_log --param

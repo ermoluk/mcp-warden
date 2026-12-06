@@ -133,6 +133,10 @@ impl ActionExecutor {
     /// authorised without re-prompting and recorded as `AuditDecision::Windowed`.
     /// If the user chooses `ApprovedForWindow` in the prompt, a new entry is
     /// inserted with `now + preset.approval_window_seconds`.
+    ///
+    /// A call that would prompt is refused, and audited as `refused`,
+    /// without asking anyone if its summary is too long for the prompt to
+    /// show in full (`max_summary_chars`).
     pub async fn authorise(
         &self,
         preset: &Preset,
@@ -166,6 +170,22 @@ impl ActionExecutor {
         {
             self.audit.record_windowed(event_id, approval_event)?;
             return Ok(event_id);
+        }
+
+        // The human must see all of what they approve: a call the prompt
+        // would cut short is refused before anyone is asked (audit 2026-12,
+        // C1). Calls that ask nobody — `auto`, `deny`, an open window — show
+        // nothing, so the limit does not apply to them.
+        if asks && let Err(err) = self.check_shown_in_full(summary) {
+            self.audit
+                .record_decision(event_id, AuditDecision::Refused)?;
+            self.audit.record_outcome(
+                event_id,
+                AuditOutcome::Err {
+                    message: err.to_string(),
+                },
+            )?;
+            return Err(err);
         }
 
         let answer = if force_prompt {
@@ -375,6 +395,33 @@ impl ActionExecutor {
         let err = WardenError::Locked;
         self.record_refused(preset, action, summary, &err);
         Err(err)
+    }
+
+    /// The most characters of a summary that any prompt this executor may
+    /// show displays: the primary transport's budget, or the fallback's if
+    /// it is smaller, since either may end up asking.
+    pub fn max_summary_chars(&self) -> usize {
+        let primary = self.approval.max_summary_chars();
+        self.approval_fallback.as_ref().map_or(primary, |fallback| {
+            primary.min(fallback.max_summary_chars())
+        })
+    }
+
+    /// An error unless every prompt this executor may show displays all of
+    /// `summary`. The error gives lengths only, never the summary, so it
+    /// cannot carry what the call holds (invariant 2).
+    fn check_shown_in_full(&self, summary: &str) -> Result<()> {
+        use mcp_warden_core::approval::{shown_in_full, shown_len};
+        let max = self.max_summary_chars();
+        if shown_in_full(summary, max) {
+            return Ok(());
+        }
+        Err(WardenError::Validation(format!(
+            "this call is too long to show in full in the approval prompt: it needs {} \
+             characters and the prompt shows at most {max}. Nobody was asked and nothing ran; \
+             split it into shorter calls",
+            shown_len(summary)
+        )))
     }
 
     /// Record a prompt the transport could not show and build the error the
@@ -905,6 +952,130 @@ mod tests {
             1,
             "force_prompt must call approval even for Auto presets"
         );
+    }
+
+    // -------- what the prompt shows (audit 2026-12, C1) --------
+
+    /// A transport that shows at most `max` characters of a summary.
+    fn showing(decision: ApprovalDecision, max: usize) -> Arc<crate::testutil::CountingApproval> {
+        crate::testutil::CountingApproval::with_budget(decision, max)
+    }
+
+    #[tokio::test]
+    async fn a_summary_the_prompt_would_cut_is_refused_unasked() {
+        let approval = showing(ApprovalDecision::Approved, 40);
+        let (exec, _dir) = exec_with(approval.clone(), None);
+        let p = preset(ApprovalPolicy::Prompt);
+        let at = format!("GET /{}", "a".repeat(35));
+        assert_eq!(at.chars().count(), 40);
+        exec.authorise(&p, "proxy_http", &at, false).await.unwrap();
+        assert_eq!(approval.calls(), 1, "a summary at the limit is asked");
+
+        let over = format!("{at}b");
+        let err = exec
+            .authorise(&p, "proxy_http", &over, false)
+            .await
+            .unwrap_err();
+        assert!(matches!(err, WardenError::Validation(_)), "{err:?}");
+        let msg = err.to_string();
+        assert!(
+            msg.contains("too long to show in full in the approval prompt")
+                && msg.contains("needs 41 characters")
+                && msg.contains("shows at most 40")
+                && msg.contains("nothing ran"),
+            "{msg}"
+        );
+        assert!(!msg.contains("aaaa"), "the error echoes the call: {msg}");
+        assert_eq!(approval.calls(), 1, "nobody is asked");
+        let e = &exec.audit.recent(1).unwrap()[0];
+        assert_eq!(e.summary, over);
+        assert_eq!(e.decision, Some(AuditDecision::Refused));
+        assert_eq!(e.outcome, Some(AuditOutcome::Err { message: msg }));
+    }
+
+    /// An invisible character is shown as an escape of eight characters or
+    /// more, so a summary within the limit can need more room than it has.
+    #[tokio::test]
+    async fn a_summary_that_grows_past_the_limit_when_shown_is_refused() {
+        let approval = showing(ApprovalDecision::Approved, 40);
+        let (exec, _dir) = exec_with(approval.clone(), None);
+        let p = preset(ApprovalPolicy::Prompt);
+        let fits = format!("{}\u{202E}", "a".repeat(32));
+        exec.authorise(&p, "proxy_http", &fits, false)
+            .await
+            .unwrap();
+        let grows = format!("{}\u{202E}", "a".repeat(33));
+        assert_eq!(grows.chars().count(), 34);
+        let err = exec
+            .authorise(&p, "proxy_http", &grows, false)
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("needs 41 characters"), "{err}");
+        assert_eq!(approval.calls(), 1);
+    }
+
+    /// The fallback asks when the primary times out, so a summary must fit
+    /// both.
+    #[tokio::test]
+    async fn the_limit_is_the_smaller_of_primary_and_fallback() {
+        let wide = showing(ApprovalDecision::Timeout, 480);
+        let narrow = showing(ApprovalDecision::Approved, 240);
+        let (exec, _d1) = exec_with(wide.clone(), Some(narrow.clone()));
+        assert_eq!(exec.max_summary_chars(), 240);
+        let (other_way, _d2) = exec_with(narrow.clone(), Some(wide.clone()));
+        assert_eq!(other_way.max_summary_chars(), 240);
+        let (alone, _d3) = exec_with(wide.clone(), None);
+        assert_eq!(alone.max_summary_chars(), 480);
+
+        let err = exec
+            .authorise(
+                &preset(ApprovalPolicy::Prompt),
+                "ssh_exec",
+                &"x".repeat(300),
+                false,
+            )
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("shows at most 240"), "{err}");
+        assert_eq!((wide.calls(), narrow.calls()), (0, 0));
+    }
+
+    /// Only a call that would be asked is held to the limit: `auto`, `deny`
+    /// and a call inside an approval window show nobody anything. A forced
+    /// prompt (`get_secret_for_env`, confirmations, `unlock`) is held to it.
+    #[tokio::test]
+    async fn calls_that_ask_nobody_are_not_held_to_the_limit() {
+        let approval = showing(ApprovalDecision::ApprovedForWindow, 40);
+        let (exec, _dir) = exec_with(approval.clone(), None);
+        let long = format!("GET /{}", "x".repeat(400));
+
+        exec.authorise(&preset(ApprovalPolicy::Auto), "proxy_http", &long, false)
+            .await
+            .unwrap();
+        let err = exec
+            .authorise(&preset(ApprovalPolicy::Deny), "proxy_http", &long, false)
+            .await
+            .unwrap_err();
+        assert!(matches!(err, WardenError::ApprovalDenied), "{err:?}");
+        assert_eq!(approval.calls(), 0);
+
+        let p = preset_with_window(Some(600));
+        exec.authorise(&p, "proxy_http", "GET /users", false)
+            .await
+            .unwrap();
+        exec.authorise(&p, "proxy_http", &long, false)
+            .await
+            .unwrap();
+        assert_eq!(approval.calls(), 1);
+        let e = &exec.audit.recent(1).unwrap()[0];
+        assert_eq!(e.decision, Some(AuditDecision::Windowed));
+
+        let err = exec
+            .authorise(&p, "proxy_http", &long, true)
+            .await
+            .unwrap_err();
+        assert!(matches!(err, WardenError::Validation(_)), "{err:?}");
+        assert_eq!(approval.calls(), 1);
     }
 
     // -------- time-boxed approvals --------

@@ -10,6 +10,9 @@ use std::time::Duration;
 pub(crate) const TITLE: &str = "mcp-warden — approval requested";
 pub(crate) const DENY: &str = "Deny";
 pub(crate) const APPROVE_ONCE: &str = "Approve once";
+/// The most characters of the summary the dialog shows; a longer call is
+/// refused before it is asked (`ApprovalTransport::max_summary_chars`).
+pub(crate) const MAX_SUMMARY_CHARS: usize = 480;
 
 /// Seconds after which the dialog gives up (and the answer is `timeout`).
 pub(crate) fn give_up_secs(req: &ApprovalRequest) -> u64 {
@@ -20,7 +23,7 @@ pub(crate) fn give_up_secs(req: &ApprovalRequest) -> u64 {
 pub(crate) fn message(req: &ApprovalRequest) -> String {
     let preset = sanitise_for_prompt(&req.preset, 64);
     let action = sanitise_for_prompt(&req.action, 32);
-    let summary = sanitise_for_prompt(&req.summary, 480);
+    let summary = sanitise_for_prompt(&req.summary, MAX_SUMMARY_CHARS);
     format!(
         "{action} → {preset}\n\n{summary}\n\nNo answer in {} s means Deny.",
         give_up_secs(req)
@@ -131,6 +134,22 @@ mod tests {
             assert!(!text.contains(c), "{text}");
         }
         assert!(text.contains(r"gh\u{200B}_pat") && text.contains(r"/srv/\u{2067}x\u{2069}"));
+    }
+
+    /// Audit 2026-12, C1: the macOS and Windows dialogs show every character
+    /// of a summary as long as the budget they report, and cut one longer.
+    #[test]
+    fn the_dialog_shows_a_summary_as_long_as_its_budget() {
+        use mcp_warden_core::approval::ApprovalTransport;
+        let budget = crate::approval::osascript::OsascriptApproval::new().max_summary_chars();
+        assert_eq!(
+            budget,
+            crate::approval::powershell::PowerShellApproval::new().max_summary_chars()
+        );
+        let at = "s".repeat(budget);
+        let req = |summary: String| ApprovalRequest::new("p".into(), "ssh_exec".into(), summary);
+        assert!(message(&req(at.clone())).contains(&format!("\n\n{at}\n\n")));
+        assert!(!message(&req(format!("{at}!"))).contains('!'));
     }
 
     #[test]

@@ -85,7 +85,7 @@ pub async fn unlock(config_dir: &Path, exec: &ActionExecutor) -> Result<()> {
         eprintln!("mcp-warden is not locked.");
         return Ok(());
     };
-    let summary = format!("Unlock mcp-warden ({})", info.describe());
+    let summary = unlock_summary(&info);
     let event_id = exec
         .authorise(&unlock_preset(), "unlock", &summary, true)
         .await
@@ -101,6 +101,26 @@ pub async fn unlock(config_dir: &Path, exec: &ActionExecutor) -> Result<()> {
     );
     eprintln!("Unlocked. MCP servers that saw the lock stay locked until they restart.");
     Ok(())
+}
+
+/// Most characters of the lock's reason the unlock prompt shows.
+const SHOWN_REASON_CHARS: usize = 100;
+
+/// `Unlock mcp-warden (locked since …: reason)`. The reason is whatever
+/// `lock --reason` was given, or whoever wrote the lock file wrote — up to
+/// 4 KiB. A prompt too long to show in full is refused unasked (audit
+/// 2026-12, C1), so a long reason would keep every unlock from asking; it is
+/// cut instead, with a visible `…`. Unlocking does the same whatever the
+/// reason says, so nothing the human approves is hidden.
+fn unlock_summary(info: &LockInfo) -> String {
+    use mcp_warden_core::approval::sanitise_for_prompt;
+    let shown = LockInfo {
+        since: info.since,
+        reason: info.reason.as_deref().map(|r| {
+            mcp_warden_core::audit::clip(&sanitise_for_prompt(r, usize::MAX), SHOWN_REASON_CHARS)
+        }),
+    };
+    format!("Unlock mcp-warden ({})", shown.describe())
 }
 
 /// The prompt shown for `unlock` reads "unlock → mcp-warden".
@@ -206,6 +226,55 @@ mod tests {
             assert!(unlock(dir.path(), &exec).await.is_err());
             assert!(lock::is_present(&dir.path().join(lock::LOCK_FILE)));
         }
+    }
+
+    /// However long the lock's reason, the unlock prompt can show all of
+    /// its summary, so the unlock is asked rather than refused as too long.
+    #[tokio::test]
+    async fn a_long_lock_reason_does_not_keep_unlock_from_asking() {
+        let dir = tempfile::tempdir().unwrap();
+        let audit = LocalSqlite::open(&dir.path().join("audit.db")).unwrap();
+        let reason = format!("{}\u{202E}{}", "r".repeat(3000), "\u{200B}".repeat(100));
+        lock(dir.path(), Some(reason), &audit, &InMemoryKeychain::new()).unwrap();
+        let approval = crate::testutil::CountingApproval::new(ApprovalDecision::Approved);
+        let exec = ActionExecutor::new(
+            Arc::new(InMemoryKeychain::new()),
+            approval.clone(),
+            None,
+            Arc::new(audit),
+        );
+        unlock(dir.path(), &exec).await.unwrap();
+        assert!(!lock::is_present(&dir.path().join(lock::LOCK_FILE)));
+        let shown = approval.shown.lock().unwrap();
+        assert_eq!(shown.len(), 1);
+        let summary = &shown[0].summary;
+        assert!(
+            summary.starts_with("Unlock mcp-warden (locked since "),
+            "{summary}"
+        );
+        assert!(summary.ends_with("rrr…)"), "{summary}");
+        assert!(
+            mcp_warden_core::approval::shown_in_full(
+                summary,
+                mcp_warden_core::approval::DEFAULT_MAX_SUMMARY_CHARS
+            ),
+            "{summary}"
+        );
+    }
+
+    /// A short reason is shown as given.
+    #[test]
+    fn the_unlock_prompt_shows_a_short_reason_whole() {
+        let info = LockInfo {
+            since: chrono::DateTime::parse_from_rfc3339("2026-12-07T10:00:00Z")
+                .unwrap()
+                .to_utc(),
+            reason: Some("agent went rogue".into()),
+        };
+        assert_eq!(
+            unlock_summary(&info),
+            "Unlock mcp-warden (locked since 2026-12-07T10:00:00Z: agent went rogue)"
+        );
     }
 
     #[tokio::test]

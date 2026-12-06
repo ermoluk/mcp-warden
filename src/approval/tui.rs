@@ -27,6 +27,10 @@ pub struct TuiApproval {
     default_timeout: Duration,
 }
 
+/// The most characters of the summary the TUI shows; a longer call is
+/// refused before it is asked (`ApprovalTransport::max_summary_chars`).
+const MAX_SUMMARY_CHARS: usize = 480;
+
 impl TuiApproval {
     pub fn from_stderr() -> Self {
         Self {
@@ -51,7 +55,7 @@ impl ApprovalTransport for TuiApproval {
         };
         let preset = sanitise_for_prompt(&req.preset, 64);
         let action = sanitise_for_prompt(&req.action, 32);
-        let summary = sanitise_for_prompt(&req.summary, 480);
+        let summary = sanitise_for_prompt(&req.summary, MAX_SUMMARY_CHARS);
         let window = super::window_button(&req);
 
         tokio::task::spawn_blocking(move || -> Result<ApprovalDecision> {
@@ -59,6 +63,10 @@ impl ApprovalTransport for TuiApproval {
         })
         .await
         .map_err(|e| WardenError::Executor(e.to_string()))?
+    }
+
+    fn max_summary_chars(&self) -> usize {
+        MAX_SUMMARY_CHARS
     }
 }
 

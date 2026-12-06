@@ -54,6 +54,22 @@ macOS can't read keys at all. That is why the TUI is never a silent fallback
 under a client; choose it explicitly only when you run `mcp-warden mcp`
 yourself in a terminal on Linux.
 
+### The prompt shows all of the call, or nobody is asked
+
+Each transport shows the call's summary — the command line, the method and
+URL, the sftp paths — up to a fixed number of characters: 480 in the macOS
+and Windows dialogs and the TUI, 240 in the Linux notification, 600 on
+Telegram. A call whose summary is longer than the prompt can show is refused
+before anyone is asked, audited as `refused`, and the agent is told to split
+it into shorter calls. With a fallback the smaller of the two limits holds,
+since either may end up asking. Invisible characters count at the length of
+the `\u{XXXX}` escape the prompt shows for them. Calls that ask nobody —
+`auto`, `deny`, or a call inside an approval window — are not affected;
+`get_secret_for_env`, confirmations (a large preset may not fit the Linux
+notification) and `unlock` are. Up to v0.6.1 the summary was cut at that
+length without a marker, so a long command could put a harmless start in
+view and run its end unseen.
+
 If a transport returns an error outright (e.g. Telegram rejects
 `sendMessage`, or no desktop session is available for the dialog), the call
 is refused without asking the fallback and audited as `failed`; the agent is
@@ -185,8 +201,9 @@ times out — the message is edited to show the outcome.
 - **`protect_content: true`.** Telegram blocks forwarding and saving of the
   prompt message.
 - **Sanitised summaries.** Control characters and ANSI escapes are stripped
-  from preset / action / summary text before sending; the summary is capped
-  at 600 characters. Secrets are never part of the summary.
+  from preset / action / summary text before sending. A call whose summary is
+  over 600 characters is refused before it is sent, so the message always
+  shows all of it. Secrets are never part of the summary.
 - **Timeout means no.** If nobody answers within `timeout_seconds`, the
   decision is `timeout` and the action does not run.
 - **Answers can't be forged locally.** Each button carries its own random
@@ -242,6 +259,12 @@ impl ApprovalTransport for MyTransport {
         // Return Timeout — never Approved — if nobody answers.
         Ok(ApprovalDecision::Denied)
     }
+
+    // How many characters of the (sanitised) summary this prompt shows.
+    // Longer calls are refused before `request` is called. Default: 240.
+    fn max_summary_chars(&self) -> usize {
+        480
+    }
 }
 ```
 
@@ -250,4 +273,6 @@ Rules every transport must follow:
 - Never display or log secret values; render only `preset`, `action`,
   `summary` and sanitise them for the target medium.
 - Never offer `ApprovedForWindow` when `window_seconds` is `None`.
+- Show at least `max_summary_chars()` characters of the sanitised summary;
+  if the medium cuts text, return the length it cuts at.
 - Fail closed: errors and timeouts must not be reported as approvals.

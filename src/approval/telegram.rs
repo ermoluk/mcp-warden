@@ -60,7 +60,9 @@ use std::time::Duration;
 const POLL_TIMEOUT_SECS: u64 = 25;
 /// Per-prompt timeout when `[approval.telegram] timeout_seconds` is unset.
 const DEFAULT_PROMPT_TIMEOUT_SECS: u64 = 120;
-const SUMMARY_MAX_CHARS: usize = 600;
+/// The most characters of the summary a prompt shows; a longer call is
+/// refused before it is asked (`ApprovalTransport::max_summary_chars`).
+const MAX_SUMMARY_CHARS: usize = 600;
 /// How often a waiting prompt looks for its answer when someone else polls.
 const WAIT_TICK: Duration = Duration::from_millis(300);
 /// Inbox files nobody claimed are removed after this long.
@@ -589,6 +591,10 @@ impl ApprovalTransport for TelegramApproval {
             .await;
         Ok(decision)
     }
+
+    fn max_summary_chars(&self) -> usize {
+        MAX_SUMMARY_CHARS
+    }
 }
 
 /// 128 random bits, hex: unguessable, so an inbox file can't be forged.
@@ -602,7 +608,7 @@ fn random_token() -> Result<String> {
 fn render_body(req: &ApprovalRequest) -> String {
     let preset = sanitise_for_prompt(&req.preset, 80);
     let action = sanitise_for_prompt(&req.action, 80);
-    let summary = sanitise_for_prompt(&req.summary, SUMMARY_MAX_CHARS);
+    let summary = sanitise_for_prompt(&req.summary, MAX_SUMMARY_CHARS);
     let mut out =
         format!("🔐 mcp-warden approval\n\nPreset: {preset}\nAction: {action}\n\n{summary}");
     // Buttons are cut short on narrow screens; the body has room.
@@ -779,6 +785,23 @@ mod tests {
             "{body}"
         );
         assert!(body.contains(r"\u{202E}gol.cod\u{2028}Approved"), "{body}");
+    }
+
+    /// Audit 2026-12, C1: the message shows every character of a summary
+    /// as long as the budget the transport reports, and cuts one longer.
+    #[test]
+    fn render_body_shows_a_summary_as_long_as_the_budget() {
+        let tg = TelegramApproval::new(Arc::new(TelegramBot::new(
+            Secret::new("t".into()),
+            CHAT,
+            Path::new("."),
+        )));
+        let at = "s".repeat(tg.max_summary_chars());
+        let mut r = req();
+        r.summary = at.clone();
+        assert!(render_body(&r).ends_with(&format!("\n\n{at}")));
+        r.summary = format!("{at}!");
+        assert!(!render_body(&r).contains('!'));
     }
 
     #[test]

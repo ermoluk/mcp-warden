@@ -51,16 +51,27 @@ impl KeychainStore for CountingKeychain {
 }
 
 /// An approval transport that answers every prompt with one decision and
-/// keeps what it was shown.
+/// keeps what it was shown. It reports the default summary budget unless
+/// built `with_budget`.
 pub struct CountingApproval {
     decision: ApprovalDecision,
+    max_summary_chars: usize,
     pub shown: Mutex<Vec<ApprovalRequest>>,
 }
 
 impl CountingApproval {
     pub fn new(decision: ApprovalDecision) -> Arc<Self> {
+        Self::with_budget(
+            decision,
+            mcp_warden_core::approval::DEFAULT_MAX_SUMMARY_CHARS,
+        )
+    }
+
+    /// One that shows at most `max_summary_chars` characters of a summary.
+    pub fn with_budget(decision: ApprovalDecision, max_summary_chars: usize) -> Arc<Self> {
         Arc::new(Self {
             decision,
+            max_summary_chars,
             shown: Mutex::new(Vec::new()),
         })
     }
@@ -75,6 +86,10 @@ impl ApprovalTransport for CountingApproval {
     async fn request(&self, req: ApprovalRequest) -> Result<ApprovalDecision> {
         self.shown.lock().unwrap().push(req);
         Ok(self.decision)
+    }
+
+    fn max_summary_chars(&self) -> usize {
+        self.max_summary_chars
     }
 }
 

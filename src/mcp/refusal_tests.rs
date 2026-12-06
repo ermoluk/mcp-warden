@@ -502,7 +502,6 @@ async fn the_prompt_names_the_destination_host() {
 /// agent puts a harmless start in view and the part that matters after it.
 /// Either the prompt shows all of it, or the call is refused unasked.
 #[tokio::test]
-#[ignore = "audit 2026-12 C1: approval prompts cut the command short and it still runs"]
 async fn audit_2026_12_c1_the_prompt_shows_all_of_what_runs() {
     use mcp_warden_core::approval::sanitise_for_prompt;
     let h = Harness::wide_open().await;
@@ -541,6 +540,67 @@ async fn audit_2026_12_c1_the_prompt_shows_all_of_what_runs() {
             summary.chars().count()
         );
     }
+}
+
+/// Audit 2026-12, C1: whatever the tool, a call too long for the prompt to
+/// show in full reads no credential, asks nobody, sends nothing and is
+/// audited as `refused`; the agent is told why.
+#[tokio::test]
+async fn audit_2026_12_c1_a_call_too_long_to_show_touches_nothing() {
+    let h = Harness::wide_open().await;
+    let words = (0..30)
+        .map(|i| format!("/srv/app/tmp/{i:02}.log"))
+        .collect::<Vec<_>>()
+        .join(" ");
+    let long_path = format!("/srv/app/{}", "a".repeat(240));
+    let errors = [
+        h.server
+            .ssh_exec(Parameters(SshExecArgs {
+                preset_name: "box".into(),
+                command: format!("rm -f {words}"),
+            }))
+            .await
+            .map(|_| ())
+            .unwrap_err(),
+        h.server
+            .ssh_run(Parameters(SshRunArgs {
+                preset_name: "box".into(),
+                command: "path".into(),
+                params: BTreeMap::from([("v".to_string(), json!(long_path))]),
+            }))
+            .await
+            .map(|_| ())
+            .unwrap_err(),
+        h.server
+            .proxy_http(Parameters(ProxyHttpArgs {
+                preset_name: "web".into(),
+                path: format!("/{}", "a".repeat(240)),
+                method: "GET".into(),
+                body: None,
+                query: None,
+            }))
+            .await
+            .map(|_| ())
+            .unwrap_err(),
+        h.server
+            .sftp_transfer(Parameters(SftpTransferArgs {
+                preset_name: "box".into(),
+                direction: "get".into(),
+                remote: long_path.clone(),
+                local: "/tmp/mcp-warden-audit-c1.txt".into(),
+            }))
+            .await
+            .map(|_| ())
+            .unwrap_err(),
+    ];
+    for e in &errors {
+        assert!(
+            e.message
+                .contains("too long to show in full in the approval prompt"),
+            "{e:?}"
+        );
+    }
+    h.assert_all_refused_untouched(errors.len()).await;
 }
 
 /// Audit 2026-12, C3. `the_prompt_names_the_destination_host` added the

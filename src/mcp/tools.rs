@@ -57,7 +57,8 @@ in the preset: each value fills one placeholder, checked by its type \
 a list) BEFORE any credential is read. Values are single words without \
 spaces or shell syntax and may not start with `-`. Returns stdout, \
 stderr and exit_code. Host key verified against known_hosts. The approval \
-prompt shows the full command. If the user previously approved a \
+prompt shows the full command; a call too long to show in full is refused \
+before anyone is asked. If the user previously approved a \
 time-boxed window for this command, the call proceeds without a new \
 prompt and is recorded as 'windowed' in the audit log. Every call is \
 recorded to the audit log.";
