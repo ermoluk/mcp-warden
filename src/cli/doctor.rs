@@ -272,10 +272,11 @@ async fn run_probes(
                         &pick_probe_path(&p.allowed_paths)
                     )
                 );
-                let event = exec
-                    .check_lock(&p.name, "doctor_probe", &summary)
-                    .await
-                    .and(exec.authorise(p, "doctor_probe", &summary, false).await);
+                // The lock first: nobody is asked while mcp-warden is locked.
+                let event = match exec.check_lock(&p.name, "doctor_probe", &summary).await {
+                    Ok(()) => exec.authorise(p, "doctor_probe", &summary, false).await,
+                    Err(e) => Err(e),
+                };
                 let call = match event {
                     Ok(call) => call,
                     Err(e) => {
@@ -1304,6 +1305,49 @@ approval = "auto"
             "the agent's server received {seen:?} after {} prompt(s): {json}",
             approval.calls()
         );
+    }
+
+    /// A locked mcp-warden asks nobody: `check_lock(..).and(authorise(..))`
+    /// built (and awaited) the prompt before it looked at the lock, so a
+    /// `doctor --deep --include-prompt` run while locked put a dialog in
+    /// front of the user for a probe that was then refused.
+    #[tokio::test]
+    async fn a_locked_doctor_asks_nobody() {
+        let cfg: Config = toml::from_str(
+            r#"
+[[preset]]
+name = "api"
+type = "http"
+description = ""
+base_url = "https://api.example.com"
+allowed_methods = ["GET"]
+allowed_paths = ["/"]
+approval = "prompt"
+"#,
+        )
+        .unwrap();
+        let kc = mcp_warden_core::keychain::memory::InMemoryKeychain::new();
+        let args = DoctorArgs {
+            deep: true,
+            include_prompt: true,
+            timeout_seconds: 5,
+            format: "json".into(),
+        };
+        let (exec, dir, approval) = probe_executor(ApprovalDecision::Approved);
+        let lock_file = dir.path().join(crate::executor::lock::LOCK_FILE);
+        crate::executor::lock::write(
+            &lock_file,
+            &crate::executor::lock::LockInfo {
+                since: chrono::Utc::now(),
+                reason: None,
+            },
+        )
+        .unwrap();
+        let exec = exec.with_lock(vec![lock_file]);
+        let scope = mcp_warden_core::stamp::Scope::of(dir.path(), None).unwrap();
+        let results = run_probes(&cfg, &kc, &args, &exec, Some(&scope)).await;
+        assert_eq!(approval.calls(), 0, "asked while locked");
+        assert!(matches!(results[0].status, ProbeStatus::Skipped));
     }
 
     #[tokio::test]
