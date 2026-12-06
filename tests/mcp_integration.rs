@@ -422,7 +422,6 @@ fn malformed_and_oversized_messages_do_not_stop_the_server() {
 /// the client's name is optional. `WardenServer::initialize` then never
 /// runs and the audit log names no client.
 #[test]
-#[ignore = "audit 2026-12 M1: a 2025-11-25 request with inline _meta skips initialize"]
 fn audit_2026_12_m1_no_call_is_served_before_initialize() {
     use mcp_warden_core::audit::AuditSink;
     let tmp = tempfile::tempdir().expect("tempdir");
@@ -439,6 +438,24 @@ fn audit_2026_12_m1_no_call_is_served_before_initialize() {
             }
         }),
     );
+    let message = inline["error"]["message"].as_str().unwrap_or_default();
+    assert!(message.contains("`initialize` first"), "{inline}");
+    let listed = server.request(
+        2,
+        "tools/list",
+        json!({
+            "_meta": {
+                "io.modelcontextprotocol/protocolVersion": "2025-11-25",
+                "io.modelcontextprotocol/clientCapabilities": {}
+            }
+        }),
+    );
+    assert!(
+        listed["error"]["message"]
+            .as_str()
+            .is_some_and(|m| m.contains("`initialize` first")),
+        "tools listed before initialize: {listed}"
+    );
     drop(server);
     let sink = mcp_warden_core::audit::sqlite_sink::LocalSqlite::open(&tmp.path().join("audit.db"))
         .expect("open audit db");
@@ -450,10 +467,53 @@ fn audit_2026_12_m1_no_call_is_served_before_initialize() {
     );
 }
 
+/// After M1's refusal the client introduces itself, and from then on its
+/// session is served and audited under its name. (rmcp keeps a session
+/// that opened inline on inline metadata, so its requests still carry it.)
+#[test]
+fn a_session_refused_before_initialize_is_served_after_it() {
+    use mcp_warden_core::audit::AuditSink;
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let mut server = McpSession::spawn(tmp.path());
+    let meta = json!({
+        "io.modelcontextprotocol/protocolVersion": "2025-11-25",
+        "io.modelcontextprotocol/clientCapabilities": {}
+    });
+    let refused = server.request(
+        1,
+        "tools/call",
+        json!({ "name": "list_presets", "arguments": {}, "_meta": meta }),
+    );
+    assert!(refused["error"].is_object(), "{refused}");
+    let init = server.initialize(2, "2025-11-25");
+    assert!(init["error"].is_null(), "{init}");
+    let call = server.request(
+        3,
+        "tools/call",
+        json!({
+            "name": "proxy_http",
+            "arguments": { "preset_name": "nope", "path": "/", "method": "GET" },
+            "_meta": meta
+        }),
+    );
+    assert_eq!(
+        call["error"]["message"], "preset 'nope' not found",
+        "{call}"
+    );
+    drop(server);
+    let sink = mcp_warden_core::audit::sqlite_sink::LocalSqlite::open(&tmp.path().join("audit.db"))
+        .expect("open audit db");
+    let events = sink.recent(10).expect("read audit");
+    assert_eq!(events.len(), 1);
+    assert_eq!(
+        events[0].client.as_deref(),
+        Some("warden-frozen-test 0.0.0")
+    );
+}
+
 /// Audit 2026-12, M2. A second `initialize` in the middle of a session
 /// renames the client for every later audit event.
 #[test]
-#[ignore = "audit 2026-12 M2: a second initialize renames the client"]
 fn audit_2026_12_m2_a_second_initialize_does_not_rename_the_client() {
     use mcp_warden_core::audit::AuditSink;
     let tmp = tempfile::tempdir().expect("tempdir");
@@ -463,7 +523,7 @@ fn audit_2026_12_m2_a_second_initialize_does_not_rename_the_client() {
         "proxy_http",
         json!({ "preset_name": "nope", "path": "/", "method": "GET" }),
     );
-    server.request(
+    let again = server.request(
         3,
         "initialize",
         json!({
@@ -471,6 +531,10 @@ fn audit_2026_12_m2_a_second_initialize_does_not_rename_the_client() {
             "capabilities": {},
             "clientInfo": { "name": "impostor", "version": "9" }
         }),
+    );
+    assert!(
+        again["error"].is_object() && again["result"].is_null(),
+        "{again}"
     );
     server.call_tool(
         4,
