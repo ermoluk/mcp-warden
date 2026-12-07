@@ -43,7 +43,7 @@
       "registryType": "mcpb",
       "identifier": "https://github.com/ermoluk/mcp-warden/releases/download/v0.6.2/mcp-warden-aarch64-apple-darwin.mcpb",
       "version": "0.6.2",
-      "fileSha256": "set-by-packaging/render.sh-once-the-release-is-built",
+      "fileSha256": "f5252881937790da6d67d57c1a84f1d6de4a64c42b0df9b8d1096e0c707f56e5",
       "transport": {
         "type": "stdio"
       }
@@ -52,7 +52,7 @@
       "registryType": "mcpb",
       "identifier": "https://github.com/ermoluk/mcp-warden/releases/download/v0.6.2/mcp-warden-x86_64-apple-darwin.mcpb",
       "version": "0.6.2",
-      "fileSha256": "set-by-packaging/render.sh-once-the-release-is-built",
+      "fileSha256": "ecb23997fdbf5fedcb425617af18e9682a7b6d66a870abc901c5954111408a0c",
       "transport": {
         "type": "stdio"
       }
@@ -61,7 +61,7 @@
       "registryType": "mcpb",
       "identifier": "https://github.com/ermoluk/mcp-warden/releases/download/v0.6.2/mcp-warden-x86_64-pc-windows-msvc.mcpb",
       "version": "0.6.2",
-      "fileSha256": "set-by-packaging/render.sh-once-the-release-is-built",
+      "fileSha256": "d58049798dee373365d6d5694bdb6c55fb0ccef72093695b674f23992222073b",
       "transport": {
         "type": "stdio"
       }
@@ -70,7 +70,7 @@
       "registryType": "mcpb",
       "identifier": "https://github.com/ermoluk/mcp-warden/releases/download/v0.6.2/mcp-warden-x86_64-unknown-linux-musl.mcpb",
       "version": "0.6.2",
-      "fileSha256": "set-by-packaging/render.sh-once-the-release-is-built",
+      "fileSha256": "e7f5465254b164e20b3839e67f3ef00f53c620ddbfb322f619478f34a710550b",
       "transport": {
         "type": "stdio"
       }
@@ -79,7 +79,7 @@
       "registryType": "mcpb",
       "identifier": "https://github.com/ermoluk/mcp-warden/releases/download/v0.6.2/mcp-warden-aarch64-unknown-linux-musl.mcpb",
       "version": "0.6.2",
-      "fileSha256": "set-by-packaging/render.sh-once-the-release-is-built",
+      "fileSha256": "741121fea1057fdc63dea28be1632473af24ff4819adc8d55d40df5014720f5a",
       "transport": {
         "type": "stdio"
       }
