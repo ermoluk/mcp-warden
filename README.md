@@ -188,13 +188,14 @@ A security release from an audit of 0.6.1. Its theme: an agent that can run mcp-
 - **The prompt shows all of what runs.** A call too long to show in full is refused before anyone is asked, instead of being cut off in the prompt.
 - **`mcp-warden lock` stops every server,** including one started on another config dir, and a confirmation holds only in the config dir it was made in.
 - **`doctor --deep` probes only what the server would serve:** an unconfirmed `auto` preset is not probed unasked.
-- **Plus:** secrets stay out of debug logs whatever `RUST_LOG` says; every approved call records its outcome; a cancelled call is dropped with its prompt; replacing or removing a stored key asks; `import` never overwrites one; the sftp prompt names the host; dependency updates.
+- **Plus:** secrets stay out of debug logs whatever `RUST_LOG` says; every approved call records its outcome; a cancelled call is dropped with its prompt; replacing or removing a stored key asks; `import` never overwrites one; the sftp prompt names the host; an OAuth2 rotation writes back only over its own refresh token, and servers on different config dirs take turns spending it; dependency updates.
 
 **After upgrading:**
 
 1. If you use Telegram approvals, run `mcp-warden approval telegram-confirm` once. Until then prompts go to the desktop.
 2. If your config dir is not the default one (a custom `MCP_WARDEN_CONFIG_DIR`, or `XDG_CONFIG_HOME` on Linux), run `mcp-warden preset confirm` for your `auto` presets there; wrapped servers ask once on their next launch.
 3. `approval_window_seconds` may be at most 86400 (24 hours).
+4. If an OAuth2 preset's provider rotates refresh tokens, store a current one once more with `mcp-warden secret add <entry>` (replacing it asks); `mcp-warden doctor` lists the entries that need it. Providers that do not rotate them, such as Google, need nothing.
 
 Every change, with the behaviour changes marked: [CHANGELOG.md](CHANGELOG.md). The audit: [`docs/security/security-audit-2026-12-06.md`](docs/security/security-audit-2026-12-06.md).
 
