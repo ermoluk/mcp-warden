@@ -48,17 +48,17 @@ pub fn load(kc: &dyn KeychainStore, preset: &Preset) -> Result<Credential> {
 
 impl Credential {
     /// Whatever must happen before the request can carry the credential:
-    /// for OAuth2, mint this call's access token (`state_dir` holds the
-    /// lock files shared with other mcp-warden processes).
+    /// for OAuth2, mint this call's access token (`locks` holds the lock
+    /// files shared with other mcp-warden processes).
     pub async fn prepare(
         &mut self,
         kc: &dyn KeychainStore,
-        state_dir: Option<&std::path::Path>,
+        locks: super::oauth2::LockDirs<'_>,
         preset: &Preset,
     ) -> Result<()> {
         if let Auth::Oauth2 { client_secret, .. } = &self.auth {
             let secret = client_secret.as_ref().map(|_| &self.secrets[0]);
-            self.minted = Some(super::oauth2::mint(kc, state_dir, preset, secret).await?);
+            self.minted = Some(super::oauth2::mint(kc, locks, preset, secret).await?);
         }
         Ok(())
     }

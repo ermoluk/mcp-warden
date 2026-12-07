@@ -328,7 +328,8 @@ scopes = ["https://www.googleapis.com/auth/drive.readonly"]
   client secret and the refresh token.
 - When the provider rotates the refresh token, the new one is written back to
   `refresh_token`'s keychain entry, under a lock shared by every mcp-warden
-  process on the config dir. That entry may not be used by anything else, and
+  process of your account, whatever its config dir (a lock file in the
+  account's own config dir). That entry may not be used by anything else, and
   it is written back only over a token stored with `mcp-warden secret add`
   while this preset (same `token_url` and `client_id`) is in the config: add
   the preset first, then the token. If storing it fails, or the stored token

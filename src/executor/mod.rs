@@ -213,6 +213,9 @@ pub struct ActionExecutor {
     /// The config dir, for lock files shared with other mcp-warden
     /// processes (`<dir>/locks/`). `None` in tests: locks are per process.
     pub state_dir: Option<std::path::PathBuf>,
+    /// The account's own config dir (`cli::account_dir_for_env`), for lock
+    /// files shared with mcp-warden processes on every config dir.
+    pub account_dir: Option<std::path::PathBuf>,
 }
 
 impl ActionExecutor {
@@ -248,6 +251,7 @@ impl ActionExecutor {
             prompting: tokio::sync::Mutex::new(()),
             lock: lock::LockState::none(),
             state_dir: None,
+            account_dir: None,
         }
     }
 }
@@ -447,6 +451,21 @@ impl ActionExecutor {
     pub fn with_state_dir(mut self, dir: std::path::PathBuf) -> Self {
         self.state_dir = Some(dir);
         self
+    }
+
+    /// Also keep the lock files every process of this account must share,
+    /// whatever its config dir, under `dir` (`cli::account_dir_for_env`).
+    pub fn with_account_dir(mut self, dir: Option<std::path::PathBuf>) -> Self {
+        self.account_dir = dir;
+        self
+    }
+
+    /// Where spending an OAuth2 refresh token takes its lock files.
+    pub fn oauth2_locks(&self) -> oauth2::LockDirs<'_> {
+        oauth2::LockDirs {
+            account: self.account_dir.as_deref(),
+            config: self.state_dir.as_deref(),
+        }
     }
 
     /// Look at the lock files every `every`, so the server latches a lock

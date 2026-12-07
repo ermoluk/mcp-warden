@@ -332,7 +332,7 @@ async fn send(
     let mut credential = super::auth::load(exec.keychain.as_ref(), preset)?;
     // OAuth2: this call's access token, minted now and dropped with the call.
     if let Err(e) = credential
-        .prepare(exec.keychain.as_ref(), exec.state_dir.as_deref(), preset)
+        .prepare(exec.keychain.as_ref(), exec.oauth2_locks(), preset)
         .await
     {
         return Err(credential.forms().scrub_error(e));

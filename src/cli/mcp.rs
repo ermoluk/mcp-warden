@@ -67,7 +67,10 @@ pub async fn cmd(config_dir: &Path, account_dir: Option<&Path>) -> Result<()> {
             // The account's lock too: whoever started this server chose its
             // config dir, not where the user's `mcp-warden lock` goes (X8).
             .with_lock(crate::executor::lock::paths(config_dir, account_dir))
-            .with_state_dir(config_dir.to_path_buf()),
+            .with_state_dir(config_dir.to_path_buf())
+            // Spending an OAuth2 refresh token waits for servers on other
+            // config dirs too, which an agent's server may be on.
+            .with_account_dir(account_dir.map(Path::to_path_buf)),
     );
     // `get_secret_for_env` may reveal the secrets of these presets and
     // wrapped servers, but never the Telegram bot token.

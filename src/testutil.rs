@@ -1,12 +1,12 @@
 //! Shared test doubles: a keychain and an approval transport that count how
-//! often they are used, a TCP listener that counts connections, the
-//! hostile-input corpus reader, fake upstreams, and checks that a text
-//! holds no form of a secret. Test-only.
+//! often they are used, a keychain in a file that processes share, a TCP
+//! listener that counts connections, the hostile-input corpus reader, fake
+//! upstreams, and checks that a text holds no form of a secret. Test-only.
 
 use async_trait::async_trait;
 use base64::Engine;
 use mcp_warden_core::approval::{ApprovalDecision, ApprovalRequest, ApprovalTransport};
-use mcp_warden_core::error::Result;
+use mcp_warden_core::error::{Result, WardenError};
 use mcp_warden_core::keychain::KeychainStore;
 use mcp_warden_core::keychain::memory::InMemoryKeychain;
 use mcp_warden_core::secret::Secret;
@@ -47,6 +47,51 @@ impl KeychainStore for CountingKeychain {
     }
     fn list_names(&self) -> Result<Vec<String>> {
         self.inner.list_names()
+    }
+}
+
+/// A keychain kept in a JSON file, so that processes — a test and the
+/// children it starts — share one. A write replaces the file atomically;
+/// writes from two processes at once may lose one, as a test of a lock
+/// wants.
+pub struct FileKeychain(pub std::path::PathBuf);
+
+impl FileKeychain {
+    fn load(&self) -> Result<std::collections::BTreeMap<String, String>> {
+        match std::fs::read(&self.0) {
+            Ok(bytes) => {
+                serde_json::from_slice(&bytes).map_err(|e| WardenError::Keychain(e.to_string()))
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Default::default()),
+            Err(e) => Err(WardenError::Io(e)),
+        }
+    }
+
+    fn save(&self, entries: &std::collections::BTreeMap<String, String>) -> Result<()> {
+        let json = serde_json::to_vec(entries).map_err(|e| WardenError::Keychain(e.to_string()))?;
+        let tmp = self.0.with_extension(format!("tmp-{}", std::process::id()));
+        std::fs::write(&tmp, json)?;
+        std::fs::rename(&tmp, &self.0)?;
+        Ok(())
+    }
+}
+
+impl KeychainStore for FileKeychain {
+    fn set(&self, name: &str, value: Secret) -> Result<()> {
+        let mut entries = self.load()?;
+        entries.insert(name.to_string(), value.expose().to_string());
+        self.save(&entries)
+    }
+    fn get(&self, name: &str) -> Result<Option<Secret>> {
+        Ok(self.load()?.remove(name).map(Secret::new))
+    }
+    fn delete(&self, name: &str) -> Result<()> {
+        let mut entries = self.load()?;
+        entries.remove(name);
+        self.save(&entries)
+    }
+    fn list_names(&self) -> Result<Vec<String>> {
+        Ok(self.load()?.into_keys().collect())
     }
 }
 

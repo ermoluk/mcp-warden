@@ -144,7 +144,8 @@ pub async fn run(
                 audit,
             )
             .with_lock(lock_paths)
-            .with_state_dir(config_dir.to_path_buf());
+            .with_state_dir(config_dir.to_path_buf())
+            .with_account_dir(account_dir.map(Path::to_path_buf));
             let results = run_probes(&cfg, kc, &args, &exec, scope.as_ref()).await;
             match args.format.as_str() {
                 "json" => {
@@ -296,7 +297,7 @@ async fn run_probes(
                     .is_some_and(|u| u.starts_with("http://"));
                 let probe_client = if plain { &direct } else { &client };
                 let (status, detail) =
-                    probe_http(p, kc, exec.state_dir.as_deref(), probe_client.as_ref()).await;
+                    probe_http(p, kc, exec.oauth2_locks(), probe_client.as_ref()).await;
                 match status {
                     ProbeStatus::Ok => {
                         let _ = call.ok(200);
@@ -363,7 +364,7 @@ pub(crate) fn audit_chain_status(db: &Path, kc: &dyn KeychainStore) -> String {
 async fn probe_http(
     p: &Preset,
     kc: &dyn KeychainStore,
-    state_dir: Option<&Path>,
+    locks: crate::executor::oauth2::LockDirs<'_>,
     client: Option<&reqwest::Client>,
 ) -> (ProbeStatus, String) {
     let Some(client) = client else {
@@ -396,7 +397,7 @@ async fn probe_http(
         Some(_) => match crate::executor::auth::load(kc, p) {
             Ok(mut credential) => {
                 // OAuth2 mints a token, as a real call would.
-                if let Err(e) = credential.prepare(kc, state_dir, p).await {
+                if let Err(e) = credential.prepare(kc, locks, p).await {
                     let e = credential.forms().scrub_error(e);
                     return (
                         ProbeStatus::AuthFailed,
