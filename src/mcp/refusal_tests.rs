@@ -588,7 +588,7 @@ async fn audit_2026_12_c1_a_call_too_long_to_show_touches_nothing() {
                 preset_name: "box".into(),
                 direction: "get".into(),
                 remote: long_path.clone(),
-                local: "/tmp/mcp-warden-audit-c1.txt".into(),
+                local: crate::executor::sftp::tests::allowed_local("mcp-warden-audit-c1.txt"),
             }))
             .await
             .map(|_| ())
@@ -617,7 +617,7 @@ async fn audit_2026_12_c3_the_sftp_prompt_names_the_host() {
             preset_name: "box".into(),
             direction: "put".into(),
             remote: "/srv/app/report.txt".into(),
-            local: "/tmp/mcp-warden-audit-c3.txt".into(),
+            local: crate::executor::sftp::tests::allowed_local("mcp-warden-audit-c3.txt"),
         }))
         .await;
     let shown = h.approval.shown.lock().unwrap();
@@ -766,7 +766,7 @@ async fn audit_2026_12_l1_every_tool_records_a_failed_secret_read() {
                 preset_name: "box".into(),
                 direction: "get".into(),
                 remote: "/srv/app/x.txt".into(),
-                local: "/tmp/mcp-warden-audit-l1.txt".into(),
+                local: crate::executor::sftp::tests::allowed_local("mcp-warden-audit-l1.txt"),
             }))
             .await
             .map(drop),
