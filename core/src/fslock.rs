@@ -3,10 +3,11 @@
 //! Every MCP client session runs its own `mcp-warden mcp`, and the CLI runs
 //! beside them. When two of them must not do the same thing at once —
 //! store a rotated OAuth2 refresh token, move the audit anchor — they take
-//! a lock file in `<config dir>/locks/`. The directory is private (0700),
-//! the file is created 0600 and never through a symlink, and the lock is
-//! the OS's own (`flock` / `LockFileEx`), released when the holder exits,
-//! however it exits.
+//! a lock file in `<config dir>/locks/` (for a refresh token, also one in
+//! the account's own config dir, shared by servers on every config dir).
+//! The directory is private (0700), the file is created 0600 and never
+//! through a symlink, and the lock is the OS's own (`flock` /
+//! `LockFileEx`), released when the holder exits, however it exits.
 
 use crate::error::{Result, WardenError};
 use sha2::{Digest, Sha256};

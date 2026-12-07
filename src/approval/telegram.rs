@@ -60,7 +60,9 @@ use std::time::Duration;
 const POLL_TIMEOUT_SECS: u64 = 25;
 /// Per-prompt timeout when `[approval.telegram] timeout_seconds` is unset.
 const DEFAULT_PROMPT_TIMEOUT_SECS: u64 = 120;
-const SUMMARY_MAX_CHARS: usize = 600;
+/// The most characters of the summary a prompt shows; a longer call is
+/// refused before it is asked (`ApprovalTransport::max_summary_chars`).
+const MAX_SUMMARY_CHARS: usize = 600;
 /// How often a waiting prompt looks for its answer when someone else polls.
 const WAIT_TICK: Duration = Duration::from_millis(300);
 /// Inbox files nobody claimed are removed after this long.
@@ -74,8 +76,8 @@ pub struct TelegramBot {
     api_base: String,
     /// `<config dir>/telegram`: poll lock, shared offset, inbox.
     dir: PathBuf,
-    /// `<config dir>/lock`, written by `/lock`.
-    lock_path: PathBuf,
+    /// The config dir's and the account's lock files, written by `/lock`.
+    lock_paths: Vec<PathBuf>,
     poll_timeout_secs: u64,
     /// Buttons of this process's waiting prompts: token → (prompt id,
     /// message id, what the button means).
@@ -90,7 +92,14 @@ pub struct TelegramBot {
 impl TelegramBot {
     /// `bot_token` comes from the OS keychain; `chat_id` is the one chat
     /// allowed to approve and to lock; `config_dir` holds the shared state.
-    pub fn new(bot_token: Secret, chat_id: i64, config_dir: &Path) -> Self {
+    /// `/lock` writes the lock in `config_dir` and in `account_dir`, like
+    /// `mcp-warden lock`.
+    pub fn new(
+        bot_token: Secret,
+        chat_id: i64,
+        config_dir: &Path,
+        account_dir: Option<&Path>,
+    ) -> Self {
         let client = reqwest::Client::builder()
             .timeout(Duration::from_secs(POLL_TIMEOUT_SECS + 10))
             .build()
@@ -101,7 +110,7 @@ impl TelegramBot {
             client,
             api_base: "https://api.telegram.org".into(),
             dir: config_dir.join("telegram"),
-            lock_path: config_dir.join(lock::LOCK_FILE),
+            lock_paths: lock::paths(config_dir, account_dir),
             poll_timeout_secs: POLL_TIMEOUT_SECS,
             pending: Mutex::new(HashMap::new()),
             decided: Mutex::new(HashMap::new()),
@@ -267,7 +276,7 @@ impl TelegramBot {
 
     /// `/lock [reason]` from the configured chat.
     async fn lock_from_telegram(&self, reason: &str) {
-        let reply = if lock::is_present(&self.lock_path) {
+        let reply = if self.lock_paths.iter().all(|p| lock::is_present(p)) {
             "mcp-warden is already locked.".to_string()
         } else {
             let reason = sanitise_for_prompt(reason.trim(), 200);
@@ -279,11 +288,23 @@ impl TelegramBot {
                     format!("Telegram /lock: {reason}")
                 }),
             };
-            match lock::write(&self.lock_path, &info) {
-                Ok(()) => "🔒 mcp-warden is locked. Every MCP server refuses every call from its \
-                     next one on. Unlock on the computer: `mcp-warden unlock`."
+            // The paths stay on this machine: only the count goes to the chat.
+            let done = lock::engage(&self.lock_paths, &info);
+            for failed in &done.failed {
+                tracing::warn!("Telegram /lock: could not write the lock file {failed}");
+            }
+            match (done.written, done.failed.len()) {
+                (_, 0) => "🔒 mcp-warden is locked. Every MCP server, on any config dir, refuses \
+                     every call from its next one on. Unlock on the computer: `mcp-warden unlock`."
                     .to_string(),
-                Err(e) => format!("Could not lock mcp-warden: {e}"),
+                (0, _) => "Could not lock mcp-warden: no lock file could be written. Run \
+                     `mcp-warden lock` on the computer."
+                    .to_string(),
+                (_, n) => format!(
+                    "🔒 mcp-warden is locked, but {n} lock file(s) could not be written, so \
+                     servers that only watch those are not stopped. Run `mcp-warden lock` on \
+                     the computer."
+                ),
             }
         };
         let _ = self.send_message(&reply, None).await;
@@ -556,10 +577,16 @@ impl ApprovalTransport for TelegramApproval {
             buttons,
         };
         bot.register(&prompt);
+        let mut waiting = Waiting {
+            bot: bot.clone(),
+            prompt,
+            body: body.clone(),
+            answered: false,
+        };
 
         let deadline = tokio::time::Instant::now() + self.prompt_timeout;
         let decision = loop {
-            if let Some(d) = bot.take_decision(&prompt) {
+            if let Some(d) = bot.take_decision(&waiting.prompt) {
                 break d;
             }
             let now = tokio::time::Instant::now();
@@ -574,7 +601,8 @@ impl ApprovalTransport for TelegramApproval {
                 tokio::time::sleep(WAIT_TICK.min(remaining)).await;
             }
         };
-        bot.forget(&prompt);
+        waiting.answered = true;
+        drop(waiting);
 
         let label = match (decision, &window) {
             (ApprovalDecision::ApprovedForWindow, Some(window)) => format!("✓ {window}"),
@@ -589,6 +617,46 @@ impl ApprovalTransport for TelegramApproval {
             .await;
         Ok(decision)
     }
+
+    fn max_summary_chars(&self) -> usize {
+        MAX_SUMMARY_CHARS
+    }
+}
+
+/// A prompt `request` is waiting on. However the wait ends its buttons are
+/// forgotten; if it ends without an answer because the request was dropped
+/// — the client cancelled the call (audit 2026-12, Q3) — the message also
+/// loses its buttons, so the chat shows nothing to press for a call nobody
+/// waits for. A late press could approve nothing anyway: its token is no
+/// longer known, and every prompt gets fresh tokens.
+struct Waiting {
+    bot: Arc<TelegramBot>,
+    prompt: Prompt,
+    /// The message text, kept when the buttons are taken off.
+    body: String,
+    answered: bool,
+}
+
+impl Drop for Waiting {
+    fn drop(&mut self) {
+        self.bot.forget(&self.prompt);
+        if self.answered {
+            return;
+        }
+        // Editing the message needs the runtime; without one (the process
+        // is ending) the buttons stay, and pressing them does nothing.
+        if let Ok(runtime) = tokio::runtime::Handle::try_current() {
+            let bot = self.bot.clone();
+            let message_id = self.prompt.message_id;
+            let text = format!(
+                "{}\n\n⊘ Cancelled: the call was withdrawn before an answer",
+                self.body
+            );
+            runtime.spawn(async move {
+                let _ = bot.edit_message(message_id, &text).await;
+            });
+        }
+    }
 }
 
 /// 128 random bits, hex: unguessable, so an inbox file can't be forged.
@@ -602,7 +670,7 @@ fn random_token() -> Result<String> {
 fn render_body(req: &ApprovalRequest) -> String {
     let preset = sanitise_for_prompt(&req.preset, 80);
     let action = sanitise_for_prompt(&req.action, 80);
-    let summary = sanitise_for_prompt(&req.summary, SUMMARY_MAX_CHARS);
+    let summary = sanitise_for_prompt(&req.summary, MAX_SUMMARY_CHARS);
     let mut out =
         format!("🔐 mcp-warden approval\n\nPreset: {preset}\nAction: {action}\n\n{summary}");
     // Buttons are cut short on narrow screens; the body has room.
@@ -705,7 +773,7 @@ mod tests {
 
     fn bot(server: &MockServer, dir: &Path) -> Arc<TelegramBot> {
         Arc::new(
-            TelegramBot::new(Secret::new("TESTTOKEN".into()), CHAT, dir)
+            TelegramBot::new(Secret::new("TESTTOKEN".into()), CHAT, dir, None)
                 .with_api_base(&server.uri(), 0),
         )
     }
@@ -781,6 +849,24 @@ mod tests {
         assert!(body.contains(r"\u{202E}gol.cod\u{2028}Approved"), "{body}");
     }
 
+    /// Audit 2026-12, C1: the message shows every character of a summary
+    /// as long as the budget the transport reports, and cuts one longer.
+    #[test]
+    fn render_body_shows_a_summary_as_long_as_the_budget() {
+        let tg = TelegramApproval::new(Arc::new(TelegramBot::new(
+            Secret::new("t".into()),
+            CHAT,
+            Path::new("."),
+            None,
+        )));
+        let at = "s".repeat(tg.max_summary_chars());
+        let mut r = req();
+        r.summary = at.clone();
+        assert!(render_body(&r).ends_with(&format!("\n\n{at}")));
+        r.summary = format!("{at}!");
+        assert!(!render_body(&r).contains('!'));
+    }
+
     #[test]
     fn render_body_spells_out_the_window_when_set() {
         let r = req().with_window(Some(600));
@@ -841,6 +927,7 @@ mod tests {
                 Secret::new("t".into()),
                 CHAT,
                 Path::new("."),
+                None,
             )))
         };
         assert_eq!(tg().timeout(), Duration::from_secs(120));
@@ -926,6 +1013,53 @@ mod tests {
         );
     }
 
+    /// Audit 2026-12, Q3. A request dropped while it waits — the client
+    /// cancelled the call — forgets its buttons, a late press approves
+    /// nothing, and the message loses its buttons.
+    #[tokio::test]
+    async fn a_dropped_request_withdraws_its_buttons() {
+        let dir = tempfile::tempdir().unwrap();
+        let server = telegram(json!([])).await;
+        let bot = bot(&server, dir.path());
+        let t = TelegramApproval::new(bot.clone()).with_timeout(Some(30));
+        let waiter = tokio::spawn(async move { t.request(req()).await });
+        let approve = loop {
+            if let Some(token) = bot.pending_token(ApprovalDecision::Approved) {
+                break token;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        };
+        waiter.abort();
+        assert!(waiter.await.unwrap_err().is_cancelled());
+        assert_eq!(
+            bot.pending_token(ApprovalDecision::Approved),
+            None,
+            "forgotten"
+        );
+        bot.dispatch(serde_json::from_value(press(1, CHAT, 7, &approve)).unwrap())
+            .await;
+        assert!(bot.decided.lock().unwrap().is_empty(), "a late press");
+
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        let edit = loop {
+            let edits: Vec<String> = server
+                .received_requests()
+                .await
+                .unwrap()
+                .into_iter()
+                .filter(|r| r.url.path().ends_with("/editMessageText"))
+                .map(|r| String::from_utf8_lossy(&r.body).into_owned())
+                .collect();
+            if let Some(edit) = edits.into_iter().next() {
+                break edit;
+            }
+            assert!(tokio::time::Instant::now() < deadline, "no edit");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        };
+        assert!(edit.contains("Cancelled"), "{edit}");
+        assert!(edit.contains("\"inline_keyboard\":[]"), "{edit}");
+    }
+
     #[tokio::test]
     async fn presses_from_another_chat_or_message_are_ignored() {
         let dir = tempfile::tempdir().unwrap();
@@ -979,18 +1113,29 @@ mod tests {
     #[tokio::test]
     async fn lock_from_the_configured_chat_locks_and_replies() {
         let dir = tempfile::tempdir().unwrap();
+        let account = tempfile::tempdir().unwrap();
         let server = telegram(json!([
             text(1, 999, "/lock not you"),
             text(2, CHAT, "/lock agent went rogue"),
         ]))
         .await;
-        let bot = bot(&server, dir.path());
+        let bot = TelegramBot::new(
+            Secret::new("TESTTOKEN".into()),
+            CHAT,
+            dir.path(),
+            Some(account.path()),
+        )
+        .with_api_base(&server.uri(), 0);
         assert!(bot.poll_once(0).await);
-        let info = lock::read(&dir.path().join(lock::LOCK_FILE)).expect("locked");
-        assert_eq!(
-            info.reason.as_deref(),
-            Some("Telegram /lock: agent went rogue")
-        );
+        // Like `mcp-warden lock`: this config dir's lock and the account's,
+        // which servers on every config dir watch (audit 2026-12, X8).
+        for path in lock::paths(dir.path(), Some(account.path())) {
+            let info = lock::read(&path).expect("locked");
+            assert_eq!(
+                info.reason.as_deref(),
+                Some("Telegram /lock: agent went rogue")
+            );
+        }
 
         let replies: Vec<String> = server
             .received_requests()

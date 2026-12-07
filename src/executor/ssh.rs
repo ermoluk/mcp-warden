@@ -1,5 +1,4 @@
 use crate::executor::ActionExecutor;
-use mcp_warden_core::audit::AuditOutcome;
 use mcp_warden_core::config::Preset;
 use mcp_warden_core::error::{Result, WardenError};
 use russh::ChannelMsg;
@@ -97,9 +96,9 @@ pub async fn run(
     let request = super::policy::Request::Ssh { command: &command };
     super::policy::check_request(preset, &request)
         .inspect_err(|e| actx.record_refused(&preset.name, "ssh_exec", &summary, e))?;
-    let event_id = actx.authorise(preset, "ssh_exec", &summary, false).await?;
+    let call = actx.authorise(preset, "ssh_exec", &summary, false).await?;
     let max_output = mcp_warden_core::commands::max_output(preset, None);
-    execute(actx, preset, event_id, command, max_output).await
+    execute(actx, preset, call, command, max_output).await
 }
 
 /// `ssh_run`: one of the preset's named commands, filled in from typed
@@ -129,26 +128,30 @@ pub async fn run_named(
     let mut scoped = preset.clone();
     scoped.approval = rendered.approval;
     let action = format!("ssh_run:{command}");
-    let event_id = actx.authorise(&scoped, &action, &summary, false).await?;
-    execute(
-        actx,
-        preset,
-        event_id,
-        rendered.command,
-        rendered.max_output,
-    )
-    .await
+    let call = actx.authorise(&scoped, &action, &summary, false).await?;
+    execute(actx, preset, call, rendered.command, rendered.max_output).await
 }
 
 /// Run `command` on the preset's host once the call was authorised as
-/// `event_id`: read the key (only now, after the checks and the approval),
-/// connect, check the host key, run the command, read at most `max_output`
-/// bytes of each stream and record the outcome. Shared by `ssh_exec` and
-/// `ssh_run`.
+/// `call`, and record how it ended — whichever step it ended at. Shared by
+/// `ssh_exec` and `ssh_run`.
 pub(crate) async fn execute(
     actx: &ActionExecutor,
     preset: &Preset,
-    event_id: i64,
+    call: super::Authorised,
+    command: String,
+    max_output: usize,
+) -> Result<SshExecResponse> {
+    let response = connect_and_run(actx, preset, command, max_output).await;
+    call.finish(response, |r| r.exit_code.unwrap_or(0) as u16)
+}
+
+/// Read the key (only now, after the checks and the approval), connect,
+/// check the host key, run the command and read at most `max_output` bytes
+/// of each stream.
+async fn connect_and_run(
+    actx: &ActionExecutor,
+    preset: &Preset,
     command: String,
     max_output: usize,
 ) -> Result<SshExecResponse> {
@@ -175,7 +178,7 @@ pub(crate) async fn execute(
     // The timeout covers the whole call — connecting, key exchange,
     // authentication and the command — so a host that stalls at any step
     // cannot hold the call open.
-    let call = async {
+    let work = async {
         let private_key = ssh_key::PrivateKey::from_openssh(key_secret.expose())
             .map_err(|e| WardenError::Executor(format!("parse private key: {e}")))?;
         drop(key_secret);
@@ -254,25 +257,9 @@ pub(crate) async fn execute(
             }),
         })
     };
-    let response: Result<SshExecResponse> = tokio::time::timeout(cmd_timeout, call)
+    tokio::time::timeout(cmd_timeout, work)
         .await
-        .unwrap_or_else(|_| Err(WardenError::Executor("ssh timeout".into())));
-
-    match &response {
-        Ok(r) => actx.audit.record_outcome(
-            event_id,
-            AuditOutcome::Ok {
-                status: r.exit_code.unwrap_or(0) as u16,
-            },
-        )?,
-        Err(e) => actx.audit.record_outcome(
-            event_id,
-            AuditOutcome::Err {
-                message: e.to_string(),
-            },
-        )?,
-    };
-    response
+        .unwrap_or_else(|_| Err(WardenError::Executor("ssh timeout".into())))
 }
 
 #[cfg(test)]

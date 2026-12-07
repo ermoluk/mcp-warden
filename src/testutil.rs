@@ -1,12 +1,12 @@
 //! Shared test doubles: a keychain and an approval transport that count how
-//! often they are used, a TCP listener that counts connections, the
-//! hostile-input corpus reader, fake upstreams, and checks that a text
-//! holds no form of a secret. Test-only.
+//! often they are used, a keychain in a file that processes share, a TCP
+//! listener that counts connections, the hostile-input corpus reader, fake
+//! upstreams, and checks that a text holds no form of a secret. Test-only.
 
 use async_trait::async_trait;
 use base64::Engine;
 use mcp_warden_core::approval::{ApprovalDecision, ApprovalRequest, ApprovalTransport};
-use mcp_warden_core::error::Result;
+use mcp_warden_core::error::{Result, WardenError};
 use mcp_warden_core::keychain::KeychainStore;
 use mcp_warden_core::keychain::memory::InMemoryKeychain;
 use mcp_warden_core::secret::Secret;
@@ -50,17 +50,73 @@ impl KeychainStore for CountingKeychain {
     }
 }
 
+/// A keychain kept in a JSON file, so that processes — a test and the
+/// children it starts — share one. A write replaces the file atomically;
+/// writes from two processes at once may lose one, as a test of a lock
+/// wants.
+pub struct FileKeychain(pub std::path::PathBuf);
+
+impl FileKeychain {
+    fn load(&self) -> Result<std::collections::BTreeMap<String, String>> {
+        match std::fs::read(&self.0) {
+            Ok(bytes) => {
+                serde_json::from_slice(&bytes).map_err(|e| WardenError::Keychain(e.to_string()))
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Default::default()),
+            Err(e) => Err(WardenError::Io(e)),
+        }
+    }
+
+    fn save(&self, entries: &std::collections::BTreeMap<String, String>) -> Result<()> {
+        let json = serde_json::to_vec(entries).map_err(|e| WardenError::Keychain(e.to_string()))?;
+        let tmp = self.0.with_extension(format!("tmp-{}", std::process::id()));
+        std::fs::write(&tmp, json)?;
+        std::fs::rename(&tmp, &self.0)?;
+        Ok(())
+    }
+}
+
+impl KeychainStore for FileKeychain {
+    fn set(&self, name: &str, value: Secret) -> Result<()> {
+        let mut entries = self.load()?;
+        entries.insert(name.to_string(), value.expose().to_string());
+        self.save(&entries)
+    }
+    fn get(&self, name: &str) -> Result<Option<Secret>> {
+        Ok(self.load()?.remove(name).map(Secret::new))
+    }
+    fn delete(&self, name: &str) -> Result<()> {
+        let mut entries = self.load()?;
+        entries.remove(name);
+        self.save(&entries)
+    }
+    fn list_names(&self) -> Result<Vec<String>> {
+        Ok(self.load()?.into_keys().collect())
+    }
+}
+
 /// An approval transport that answers every prompt with one decision and
-/// keeps what it was shown.
+/// keeps what it was shown. It reports the default summary budget unless
+/// built `with_budget`.
 pub struct CountingApproval {
     decision: ApprovalDecision,
+    max_summary_chars: usize,
     pub shown: Mutex<Vec<ApprovalRequest>>,
 }
 
 impl CountingApproval {
     pub fn new(decision: ApprovalDecision) -> Arc<Self> {
+        Self::with_budget(
+            decision,
+            mcp_warden_core::approval::DEFAULT_MAX_SUMMARY_CHARS,
+        )
+    }
+
+    /// One that shows at most `max_summary_chars` characters of a summary.
+    pub fn with_budget(decision: ApprovalDecision, max_summary_chars: usize) -> Arc<Self> {
         Arc::new(Self {
             decision,
+            max_summary_chars,
             shown: Mutex::new(Vec::new()),
         })
     }
@@ -75,6 +131,10 @@ impl ApprovalTransport for CountingApproval {
     async fn request(&self, req: ApprovalRequest) -> Result<ApprovalDecision> {
         self.shown.lock().unwrap().push(req);
         Ok(self.decision)
+    }
+
+    fn max_summary_chars(&self) -> usize {
+        self.max_summary_chars
     }
 }
 
@@ -340,15 +400,23 @@ pub fn audit_text(db: &std::path::Path) -> String {
 }
 
 /// Collect what `tracing` writes while the returned guard lives, to check
-/// what would reach stderr.
+/// what would reach stderr: through the server's own filter
+/// (`logging::filter`), with the most `RUST_LOG` can ask for (`trace`).
 pub fn capture_logs() -> (CapturedLogs, tracing::subscriber::DefaultGuard) {
+    capture_logs_with("trace")
+}
+
+/// [`capture_logs`] with `rust_log` as the value of `RUST_LOG`.
+pub fn capture_logs_with(rust_log: &str) -> (CapturedLogs, tracing::subscriber::DefaultGuard) {
+    use tracing_subscriber::layer::{Layer, SubscriberExt};
     let logs = CapturedLogs::default();
     let writer = logs.clone();
-    let subscriber = tracing_subscriber::fmt()
-        .with_writer(move || writer.clone())
-        .with_max_level(tracing::Level::TRACE)
-        .with_ansi(false)
-        .finish();
+    let subscriber = tracing_subscriber::registry().with(
+        tracing_subscriber::fmt::layer()
+            .with_writer(move || writer.clone())
+            .with_ansi(false)
+            .with_filter(crate::logging::filter(rust_log)),
+    );
     (logs, tracing::subscriber::set_default(subscriber))
 }
 

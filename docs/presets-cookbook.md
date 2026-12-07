@@ -68,7 +68,9 @@ window proceed without re-prompting and are recorded with
 `decision = "windowed"` — `mcp-warden audit --decision windowed` lists them.
 Restart `mcp-warden mcp` to clear all active windows.
 
-Set or change the cap from the CLI:
+Set or change the cap from the CLI. It is at most 86400 seconds (24
+hours); a longer window is refused here and, in `config.toml`, when the
+server starts:
 
 ```bash
 mcp-warden approval linear-read prompt --window 600   # set 10 min
@@ -166,7 +168,8 @@ params.path = { type = "path", pattern = "/srv/app/uploads/[a-z0-9._-]+" }
   command over 1024 bytes, an undeclared or unused parameter, or a bad pattern
   stops the server with the preset and command named.
 - **Approval.** A command may set its own `approval`; the window is per
-  command (`ssh_run:tail_log`), and the prompt shows the full command line. A
+  command (`ssh_run:tail_log`), and the prompt shows the full command line —
+  a call too long to show in full is refused before anyone is asked. A
   command's `auto` needs `mcp-warden approval deploy auto --command tail_log
   --confirm-auto` and counts only once the preset is confirmed.
 - **Try it first.** `mcp-warden preset test deploy --run tail_log --param
@@ -325,8 +328,13 @@ scopes = ["https://www.googleapis.com/auth/drive.readonly"]
   client secret and the refresh token.
 - When the provider rotates the refresh token, the new one is written back to
   `refresh_token`'s keychain entry, under a lock shared by every mcp-warden
-  process. That entry may not be used by anything else. If storing it fails,
-  the call fails and says so.
+  process of your account, whatever its config dir (a lock file in the
+  account's own config dir). That entry may not be used by anything else, and
+  it is written back only over a token stored with `mcp-warden secret add`
+  while this preset (same `token_url` and `client_id`) is in the config: add
+  the preset first, then the token. If storing it fails, or the stored token
+  was not added that way, the call fails and says so; `mcp-warden doctor`
+  lists refresh tokens a rotation would not replace.
 - `get_secret_for_env` never reveals an OAuth2 preset's secrets.
 - A failing token endpoint is reported by status and `error` code only.
 

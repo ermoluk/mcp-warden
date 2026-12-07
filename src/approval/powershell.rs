@@ -160,6 +160,10 @@ impl ApprovalTransport for PowerShellApproval {
         }
         dialog::run(cmd, "powershell", &req, self.grace, window.as_deref()).await
     }
+
+    fn max_summary_chars(&self) -> usize {
+        dialog::MAX_SUMMARY_CHARS
+    }
 }
 
 /// `-EncodedCommand` takes the script as base64 of its UTF-16LE text, which

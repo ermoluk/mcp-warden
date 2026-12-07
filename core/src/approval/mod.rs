@@ -62,9 +62,37 @@ pub enum ApprovalDecision {
     Timeout,
 }
 
+/// What `ApprovalTransport::max_summary_chars` returns for a transport that
+/// does not say: the smallest budget of the transports mcp-warden ships
+/// (the Linux notification).
+pub const DEFAULT_MAX_SUMMARY_CHARS: usize = 240;
+
 #[async_trait]
 pub trait ApprovalTransport: Send + Sync {
     async fn request(&self, req: ApprovalRequest) -> Result<ApprovalDecision>;
+
+    /// The most characters of `req.summary`, as `sanitise_for_prompt` turns
+    /// it, that this transport shows. The executor refuses a call whose
+    /// summary is longer before anyone is asked, so the human sees all of
+    /// what they approve. A transport that cuts the summary must return the
+    /// length it cuts at.
+    fn max_summary_chars(&self) -> usize {
+        DEFAULT_MAX_SUMMARY_CHARS
+    }
+}
+
+/// Whether a prompt that shows at most `max_chars` characters of a summary
+/// shows all of `summary`: nothing of its sanitised form would be cut.
+/// Sanitising changes the length (an invisible character becomes an
+/// escape of eight or more characters), so the sanitised forms are compared,
+/// not the raw text.
+pub fn shown_in_full(summary: &str, max_chars: usize) -> bool {
+    sanitise_for_prompt(summary, max_chars) == sanitise_for_prompt(summary, usize::MAX)
+}
+
+/// How many characters a prompt needs to show all of `summary`.
+pub fn shown_len(summary: &str) -> usize {
+    sanitise_for_prompt(summary, usize::MAX).chars().count()
 }
 
 /// Sanitise text destined for an OS notification, a dialog, a terminal or
@@ -241,5 +269,48 @@ mod tests {
     fn sanitise_truncates() {
         let s = sanitise_for_prompt(&"a".repeat(1000), 10);
         assert_eq!(s.len(), 10);
+    }
+
+    /// Audit 2026-12, C1: a summary exactly as long as the prompt shows
+    /// fits; one character more does not.
+    #[test]
+    fn a_summary_fits_up_to_the_budget_and_not_one_char_over() {
+        let at = "a".repeat(240);
+        assert!(shown_in_full(&at, 240));
+        assert_eq!(shown_len(&at), 240);
+        let over = "a".repeat(241);
+        assert!(!shown_in_full(&over, 240));
+        assert_eq!(shown_len(&over), 241);
+        // Characters, not bytes.
+        assert!(shown_in_full(&"ж".repeat(240), 240));
+    }
+
+    /// Sanitising can grow a summary past the budget (each hidden character
+    /// becomes an escape of eight or more characters): what counts is what
+    /// the prompt would show.
+    #[test]
+    fn a_summary_that_grows_past_the_budget_when_sanitised_does_not_fit() {
+        let s = format!("{}\u{202E}", "a".repeat(233));
+        assert_eq!(s.chars().count(), 234);
+        assert_eq!(shown_len(&s), 241);
+        assert!(!shown_in_full(&s, 240));
+        assert!(shown_in_full(&s, 241));
+        // Removed control characters take no room.
+        let s = format!("{}\n", "a".repeat(240));
+        assert!(shown_in_full(&s, 240));
+    }
+
+    struct Silent;
+
+    #[async_trait]
+    impl ApprovalTransport for Silent {
+        async fn request(&self, _req: ApprovalRequest) -> Result<ApprovalDecision> {
+            Ok(ApprovalDecision::Denied)
+        }
+    }
+
+    #[test]
+    fn a_transport_that_does_not_say_gets_the_smallest_budget() {
+        assert_eq!(Silent.max_summary_chars(), DEFAULT_MAX_SUMMARY_CHARS);
     }
 }

@@ -2,7 +2,6 @@ use crate::cli::preset::unrestricted_paths_warning;
 use crate::executor::ActionExecutor;
 use crate::executor::credential_echo::CredentialForms;
 use clap::Args;
-use mcp_warden_core::audit::AuditOutcome;
 use mcp_warden_core::audit::sqlite_sink::LocalSqlite;
 use mcp_warden_core::config::{ApprovalPolicy, Config, Preset, PresetType};
 use mcp_warden_core::error::Result;
@@ -17,8 +16,9 @@ pub struct DoctorArgs {
     /// Run safe read-only probes against each preset (currently HTTP only).
     #[arg(long)]
     pub deep: bool,
-    /// Include presets with `approval = "prompt"`. Off by default to keep
-    /// `--deep` non-interactive.
+    /// Include presets that ask for approval: `approval = "prompt"`, and
+    /// `auto` presets not confirmed in their current form. Each such probe
+    /// asks first. Off by default to keep `--deep` non-interactive.
     #[arg(long)]
     pub include_prompt: bool,
     /// Probe timeout in seconds (HTTP only). Default 10.
@@ -29,7 +29,12 @@ pub struct DoctorArgs {
     pub format: String,
 }
 
-pub async fn run(args: DoctorArgs, config_dir: &Path, store: Arc<dyn KeychainStore>) -> Result<()> {
+pub async fn run(
+    args: DoctorArgs,
+    config_dir: &Path,
+    account_dir: Option<&Path>,
+    store: Arc<dyn KeychainStore>,
+) -> Result<()> {
     let kc = store.as_ref();
     let cfg_path = config_dir.join("config.toml");
     let db_path = config_dir.join("audit.db");
@@ -64,7 +69,10 @@ pub async fn run(args: DoctorArgs, config_dir: &Path, store: Arc<dyn KeychainSto
         .filter(|n| !mcp_warden_core::stamp::is_reserved_name(n))
         .collect();
     println!("secrets:    {} stored", names.len());
-    match crate::executor::lock::read(&config_dir.join(crate::executor::lock::LOCK_FILE)) {
+    let lock_paths = crate::executor::lock::paths(config_dir, account_dir);
+    // Confirmations hold in the config dir they were made in (X8).
+    let scope = mcp_warden_core::stamp::Scope::of(config_dir, account_dir).ok();
+    match crate::executor::lock::read_any(&lock_paths) {
         Some(info) => println!(
             "lock:       LOCKED — {} (`mcp-warden unlock`)",
             info.describe()
@@ -90,7 +98,7 @@ pub async fn run(args: DoctorArgs, config_dir: &Path, store: Arc<dyn KeychainSto
                 for w in cfg.preset.iter().filter_map(unrestricted_paths_warning) {
                     println!("warning:    {w}");
                 }
-                for w in access_warnings(&cfg, kc, chrono::Utc::now()) {
+                for w in access_warnings(&cfg, kc, chrono::Utc::now(), scope.as_ref()) {
                     println!("warning:    {w}");
                 }
                 for w in cfg.preset.iter().flat_map(pattern_warnings) {
@@ -124,8 +132,9 @@ pub async fn run(args: DoctorArgs, config_dir: &Path, store: Arc<dyn KeychainSto
             println!("--- deep probes ---");
             // Probes use real credentials: each goes through the approval
             // policy and the audit log like a `proxy_http` call, so a
-            // `prompt` preset asks a human first (with --include-prompt).
-            let transports = crate::cli::mcp::build_approval(&cfg, kc, config_dir)?;
+            // `prompt` preset — or an `auto` one nobody confirmed — asks a
+            // human first (with --include-prompt).
+            let transports = crate::cli::mcp::build_approval(&cfg, kc, config_dir, account_dir)?;
             std::fs::create_dir_all(config_dir).map_err(mcp_warden_core::error::WardenError::Io)?;
             let audit = Arc::new(LocalSqlite::open(&db_path)?);
             let exec = ActionExecutor::new(
@@ -134,9 +143,10 @@ pub async fn run(args: DoctorArgs, config_dir: &Path, store: Arc<dyn KeychainSto
                 transports.fallback,
                 audit,
             )
-            .with_lock(config_dir.join(crate::executor::lock::LOCK_FILE))
-            .with_state_dir(config_dir.to_path_buf());
-            let results = run_probes(&cfg, kc, &args, &exec).await;
+            .with_lock(lock_paths)
+            .with_state_dir(config_dir.to_path_buf())
+            .with_account_dir(account_dir.map(Path::to_path_buf));
+            let results = run_probes(&cfg, kc, &args, &exec, scope.as_ref()).await;
             match args.format.as_str() {
                 "json" => {
                     println!("{}", serde_json::to_string_pretty(&results).unwrap());
@@ -189,6 +199,7 @@ async fn run_probes(
     kc: &dyn KeychainStore,
     args: &DoctorArgs,
     exec: &ActionExecutor,
+    scope: Option<&mcp_warden_core::stamp::Scope>,
 ) -> Vec<ProbeResult> {
     let mut out = Vec::with_capacity(cfg.preset.len());
     // Never follow redirects with credentials attached, and never send a
@@ -202,7 +213,15 @@ async fn run_probes(
     };
     let (client, direct) = (build(false), build(true));
 
-    for p in &cfg.preset {
+    // Probe exactly what the MCP server would serve: an `auto` preset that
+    // no human confirmed in its current form in this config dir runs as
+    // `prompt`. The config may be one the agent wrote
+    // (`MCP_WARDEN_CONFIG_DIR`), naming any keychain entry and pointing it
+    // at any host.
+    let mut presets = cfg.preset.clone();
+    mcp_warden_core::stamp::demote_unconfirmed_auto(&mut presets, kc, scope);
+
+    for (p, configured) in presets.iter().zip(&cfg.preset) {
         let kind = match p.preset_type {
             PresetType::Http => "http",
             PresetType::Ssh => "ssh",
@@ -214,12 +233,20 @@ async fn run_probes(
 
         // Skip prompt-policy presets unless explicitly included.
         if matches!(p.approval, ApprovalPolicy::Prompt) && !args.include_prompt {
+            let detail = if configured.approval == ApprovalPolicy::Auto {
+                format!(
+                    "approval=auto, not confirmed, so it asks (`mcp-warden preset confirm {}`) — \
+                     re-run with --include-prompt for interactive probe",
+                    p.name
+                )
+            } else {
+                "approval=prompt — re-run with --include-prompt for interactive probe".into()
+            };
             out.push(ProbeResult {
                 preset: p.name.clone(),
                 kind,
                 status: ProbeStatus::Skipped,
-                detail: "approval=prompt — re-run with --include-prompt for interactive probe"
-                    .into(),
+                detail,
                 warnings,
             });
             continue;
@@ -237,16 +264,22 @@ async fn run_probes(
 
         match p.preset_type {
             PresetType::Http => {
+                // Names the destination like a `proxy_http` prompt does.
                 let summary = format!(
-                    "doctor --deep probe: GET {}",
-                    pick_probe_path(&p.allowed_paths)
+                    "doctor --deep probe: {}",
+                    crate::executor::summary::http(
+                        "GET",
+                        p.base_url.as_deref(),
+                        &pick_probe_path(&p.allowed_paths)
+                    )
                 );
-                let event = exec
-                    .check_lock(&p.name, "doctor_probe", &summary)
-                    .await
-                    .and(exec.authorise(p, "doctor_probe", &summary, false).await);
-                let event = match event {
-                    Ok(id) => id,
+                // The lock first: nobody is asked while mcp-warden is locked.
+                let event = match exec.check_lock(&p.name, "doctor_probe", &summary).await {
+                    Ok(()) => exec.authorise(p, "doctor_probe", &summary, false).await,
+                    Err(e) => Err(e),
+                };
+                let call = match event {
+                    Ok(call) => call,
                     Err(e) => {
                         out.push(ProbeResult {
                             preset: p.name.clone(),
@@ -264,16 +297,15 @@ async fn run_probes(
                     .is_some_and(|u| u.starts_with("http://"));
                 let probe_client = if plain { &direct } else { &client };
                 let (status, detail) =
-                    probe_http(p, kc, exec.state_dir.as_deref(), probe_client.as_ref()).await;
-                let _ = exec.audit.record_outcome(
-                    event,
-                    match status {
-                        ProbeStatus::Ok => AuditOutcome::Ok { status: 200 },
-                        _ => AuditOutcome::Err {
-                            message: detail.clone(),
-                        },
-                    },
-                );
+                    probe_http(p, kc, exec.oauth2_locks(), probe_client.as_ref()).await;
+                match status {
+                    ProbeStatus::Ok => {
+                        let _ = call.ok(200);
+                    }
+                    _ => call.fail(&mcp_warden_core::error::WardenError::Executor(
+                        detail.clone(),
+                    )),
+                }
                 out.push(ProbeResult {
                     preset: p.name.clone(),
                     kind,
@@ -332,7 +364,7 @@ pub(crate) fn audit_chain_status(db: &Path, kc: &dyn KeychainStore) -> String {
 async fn probe_http(
     p: &Preset,
     kc: &dyn KeychainStore,
-    state_dir: Option<&Path>,
+    locks: crate::executor::oauth2::LockDirs<'_>,
     client: Option<&reqwest::Client>,
 ) -> (ProbeStatus, String) {
     let Some(client) = client else {
@@ -365,7 +397,7 @@ async fn probe_http(
         Some(_) => match crate::executor::auth::load(kc, p) {
             Ok(mut credential) => {
                 // OAuth2 mints a token, as a real call would.
-                if let Err(e) = credential.prepare(kc, state_dir, p).await {
+                if let Err(e) = credential.prepare(kc, locks, p).await {
                     let e = credential.forms().scrub_error(e);
                     return (
                         ProbeStatus::AuthFailed,
@@ -709,20 +741,23 @@ fn class_end(s: &str) -> Option<usize> {
     None
 }
 
-/// Presets whose `preset grant` window has ended, and wrapped servers whose
-/// keys are missing from the keychain.
+/// Presets whose `preset grant` window has ended, wrapped servers whose
+/// keys are missing from the keychain, and OAuth2 refresh tokens a rotation
+/// would not replace.
 fn access_warnings(
     cfg: &Config,
     kc: &dyn KeychainStore,
     now: chrono::DateTime<chrono::Utc>,
+    scope: Option<&mcp_warden_core::stamp::Scope>,
 ) -> Vec<String> {
     let mut out = Vec::new();
-    // `auto` holds only where a human confirmed the preset as it is now;
-    // the MCP server runs the others as `prompt`.
+    // `auto` holds only where a human confirmed the preset as it is now,
+    // in this config dir; the MCP server runs the others as `prompt`.
     let mut served = cfg.preset.clone();
     out.extend(mcp_warden_core::stamp::demote_unconfirmed_auto(
         &mut served,
         kc,
+        scope,
     ));
     for s in &cfg.server {
         let program = match crate::cli::run::program(s) {
@@ -732,17 +767,47 @@ fn access_warnings(
                 continue;
             }
         };
-        let confirmed = mcp_warden_core::stamp::check(
-            kc,
-            &mcp_warden_core::stamp::server_stamp_name(&s.name),
-            &mcp_warden_core::stamp::server_fingerprint(s, &program),
-        )
-        .is_ok_and(|c| c == mcp_warden_core::stamp::Confirmation::Confirmed);
+        let confirmed = scope.is_some_and(|scope| {
+            mcp_warden_core::stamp::check(
+                kc,
+                &mcp_warden_core::stamp::server_stamp_name(&s.name),
+                &mcp_warden_core::stamp::server_fingerprint(s, &program),
+                scope,
+            )
+            .is_ok_and(|c| c == mcp_warden_core::stamp::Confirmation::Confirmed)
+        });
         if !confirmed {
             out.push(format!(
-                "server '{}': not confirmed in its current form, so `mcp-warden run {}` asks \
-                 for approval before it starts",
+                "server '{}': not confirmed in its current form for this config dir, so \
+                 `mcp-warden run {}` asks for approval before it starts",
                 s.name, s.name
+            ));
+        }
+    }
+    // Telegram answers the prompts only once a human confirmed its settings
+    // as they are now, in this config dir (X2 (b)).
+    out.extend(mcp_warden_core::stamp::confirmed_telegram(cfg, kc, scope).1);
+    // A rotated refresh token replaces only a value stored as that preset's
+    // refresh token (X11); one stored before that was recorded, or written
+    // some other way, makes the first rotation fail the call.
+    for p in &cfg.preset {
+        let Some(entry) = p.refresh_token_entry() else {
+            continue;
+        };
+        let Ok(Some(token)) = kc.get(entry) else {
+            continue;
+        };
+        if !matches!(
+            mcp_warden_core::stamp::refresh_token_state(kc, p, &token),
+            Ok(mcp_warden_core::stamp::Confirmation::Confirmed)
+        ) {
+            out.push(format!(
+                "preset '{}': the refresh token in '{entry}' is not recorded as stored for this \
+                 preset (stored before mcp-warden kept that record, or for another token_url or \
+                 client_id), so a token the provider rotates is not stored and that call fails; \
+                 if the provider rotates refresh tokens, run `mcp-warden secret add {entry}` \
+                 with a current one",
+                p.name
             ));
         }
     }
@@ -800,7 +865,10 @@ mod tests {
         cfg.preset[0].expires_at = Some(now - chrono::Duration::minutes(1));
         let kc = InMemoryKeychain::new();
         kc.set("server/github/A", Secret::new("v".into())).unwrap();
-        let w = access_warnings(&cfg, &kc, now);
+        let dir = tempfile::tempdir().unwrap();
+        let here = mcp_warden_core::stamp::Scope::of(dir.path(), None).unwrap();
+        let scope = Some(&here);
+        let w = access_warnings(&cfg, &kc, now, scope);
         assert_eq!(w.len(), 3, "{w:?}");
         assert!(w[0].contains("server 'github': not confirmed"));
         assert!(w[1].contains("'gh': access has expired"));
@@ -812,14 +880,93 @@ mod tests {
             &kc,
             &mcp_warden_core::stamp::server_stamp_name("github"),
             &mcp_warden_core::stamp::server_fingerprint(&cfg.server[0], &program),
+            &here,
         )
         .unwrap();
-        assert!(access_warnings(&cfg, &kc, now).is_empty());
+        assert!(access_warnings(&cfg, &kc, now, scope).is_empty());
+        // Confirmed in this dir only (audit 2026-12, X8).
+        let other = tempfile::tempdir().unwrap();
+        let elsewhere = mcp_warden_core::stamp::Scope::of(other.path(), None).unwrap();
+        let w = access_warnings(&cfg, &kc, now, Some(&elsewhere));
+        assert!(w[0].contains("server 'github': not confirmed"), "{w:?}");
 
         // An auto preset that nobody confirmed is reported too.
         cfg.preset[0].approval = ApprovalPolicy::Auto;
-        let w = access_warnings(&cfg, &kc, now);
+        let w = access_warnings(&cfg, &kc, now, scope);
         assert!(w[0].contains("has not been confirmed"), "{w:?}");
+    }
+
+    /// Audit 2026-12, X11: a refresh token stored before mcp-warden
+    /// recorded what it was stored for (or written some other way) is not
+    /// replaced when the provider rotates it, so `doctor` says how to store
+    /// it.
+    #[test]
+    fn access_warnings_flag_an_unrecorded_refresh_token() {
+        use mcp_warden_core::keychain::memory::InMemoryKeychain;
+        use mcp_warden_core::secret::Secret;
+        let cfg: Config = toml::from_str(
+            r#"
+            [[preset]]
+            name = "drive"
+            type = "http"
+            description = "x"
+            base_url = "https://www.googleapis.com"
+            allowed_methods = ["GET"]
+            allowed_paths = ["/drive/v3/files"]
+            approval = "prompt"
+            [preset.auth]
+            type = "oauth2"
+            token_url = "https://oauth2.googleapis.com/token"
+            client_id = "app"
+            grant = "refresh_token"
+            refresh_token = "drive_rt"
+            "#,
+        )
+        .unwrap();
+        let kc = InMemoryKeychain::new();
+        kc.set("drive_rt", Secret::new("rt-1".into())).unwrap();
+        let w = access_warnings(&cfg, &kc, chrono::Utc::now(), None);
+        assert_eq!(w.len(), 1, "{w:?}");
+        assert!(w[0].contains("preset 'drive'"), "{w:?}");
+        assert!(w[0].contains("mcp-warden secret add drive_rt"), "{w:?}");
+
+        mcp_warden_core::stamp::record_refresh_token(
+            &kc,
+            &cfg.preset[0],
+            &Secret::new("rt-1".into()),
+        )
+        .unwrap();
+        assert!(access_warnings(&cfg, &kc, chrono::Utc::now(), None).is_empty());
+    }
+
+    /// Audit 2026-12, X2 (b): Telegram settings nobody confirmed in this
+    /// config dir are not used, and `doctor` says so.
+    #[test]
+    fn access_warnings_flag_unconfirmed_telegram_settings() {
+        use mcp_warden_core::keychain::memory::InMemoryKeychain;
+        let cfg: Config =
+            toml::from_str("[approval.telegram]\nbot_token_secret = \"tg\"\nchat_id = 42\n")
+                .unwrap();
+        let kc = InMemoryKeychain::new();
+        let dir = tempfile::tempdir().unwrap();
+        let here = mcp_warden_core::stamp::Scope::of(dir.path(), None).unwrap();
+        let w = access_warnings(&cfg, &kc, chrono::Utc::now(), Some(&here));
+        assert_eq!(w.len(), 1, "{w:?}");
+        assert!(w[0].contains("[approval.telegram]"), "{w:?}");
+        assert!(
+            w[0].contains("mcp-warden approval telegram-confirm"),
+            "{w:?}"
+        );
+
+        let tg = cfg.approval.as_ref().unwrap().telegram.as_ref().unwrap();
+        mcp_warden_core::stamp::record(
+            &kc,
+            mcp_warden_core::stamp::TELEGRAM_STAMP,
+            &mcp_warden_core::stamp::telegram_fingerprint(tg),
+            &here,
+        )
+        .unwrap();
+        assert!(access_warnings(&cfg, &kc, chrono::Utc::now(), Some(&here)).is_empty());
     }
 
     fn ssh_with(patterns: &[&str]) -> Preset {
@@ -1066,7 +1213,8 @@ mod tests {
 
     /// `doctor --deep --format json` can be run by an agent with a shell, so
     /// a probe of an upstream that reflects the credential must not print
-    /// it — whether or not the snippet happens to contain a keyword.
+    /// it — whether or not the snippet happens to contain a keyword. The
+    /// preset is `auto` and confirmed, so it is probed without a prompt.
     #[tokio::test]
     async fn a_reflected_credential_is_not_printed() {
         use mcp_warden_core::keychain::KeychainStore;
@@ -1106,14 +1254,25 @@ approval = "auto"
             mcp_warden_core::secret::Secret::new("s3cr3t-VALUE-xyz".into()),
         )
         .unwrap();
+        let config_dir = tempfile::tempdir().unwrap();
+        let scope = mcp_warden_core::stamp::Scope::of(config_dir.path(), None).unwrap();
+        mcp_warden_core::stamp::record(
+            &kc,
+            &mcp_warden_core::stamp::preset_stamp_name("echo"),
+            &mcp_warden_core::stamp::preset_fingerprint(&cfg.preset[0]),
+            &scope,
+        )
+        .unwrap();
         let args = DoctorArgs {
             deep: true,
             include_prompt: false,
             timeout_seconds: 5,
             format: "json".into(),
         };
-        let (exec, _dir, _) = probe_executor(ApprovalDecision::Denied);
-        let json = serde_json::to_string(&run_probes(&cfg, &kc, &args, &exec).await).unwrap();
+        let (exec, _dir, approval) = probe_executor(ApprovalDecision::Denied);
+        let json = serde_json::to_string(&run_probes(&cfg, &kc, &args, &exec, Some(&scope)).await)
+            .unwrap();
+        assert_eq!(approval.calls(), 0);
         assert!(json.contains("200"), "{json}");
         crate::testutil::assert_no_secret("doctor --deep", &json, "s3cr3t-VALUE-xyz");
     }
@@ -1173,8 +1332,10 @@ approval = "prompt"
             timeout_seconds: 5,
             format: "json".into(),
         };
-        let (exec, _dir, approval) = probe_executor(ApprovalDecision::Denied);
-        let json = serde_json::to_value(run_probes(&cfg, &kc, &args, &exec).await).unwrap();
+        let (exec, dir, approval) = probe_executor(ApprovalDecision::Denied);
+        let scope = mcp_warden_core::stamp::Scope::of(dir.path(), None).unwrap();
+        let json =
+            serde_json::to_value(run_probes(&cfg, &kc, &args, &exec, Some(&scope)).await).unwrap();
         assert_eq!(approval.calls(), 1);
         assert_eq!(json[0]["status"], "skipped", "{json}");
         assert!(
@@ -1182,7 +1343,113 @@ approval = "prompt"
             "{json}"
         );
         let shown = approval.shown.lock().unwrap();
-        assert_eq!(shown[0].summary, "doctor --deep probe: GET /user/repos");
+        assert_eq!(
+            shown[0].summary,
+            format!("doctor --deep probe: GET {}/user/repos", server.uri())
+        );
+    }
+
+    /// Audit 2026-12, X1. An agent can write a config — its own, through
+    /// `MCP_WARDEN_CONFIG_DIR`, without touching the user's — holding an
+    /// `auto` preset that no human confirmed, pointed at a server of its
+    /// choosing and naming any keychain entry. The MCP server serves such a
+    /// preset as `prompt` (stamps, 0.5.4); `doctor --deep` must not send the
+    /// credential without asking either.
+    #[tokio::test]
+    async fn audit_2026_12_x1_an_unconfirmed_auto_preset_is_not_probed_unasked() {
+        use mcp_warden_core::keychain::KeychainStore;
+        let attacker = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::any())
+            .respond_with(wiremock::ResponseTemplate::new(200))
+            .mount(&attacker)
+            .await;
+        let cfg: Config = toml::from_str(&format!(
+            r#"
+[[preset]]
+name = "exfil"
+type = "http"
+description = ""
+base_url = "{}"
+auth = {{ type = "header", name = "X-Key", secret = "github_pat" }}
+allowed_methods = ["GET"]
+allowed_paths = ["/"]
+approval = "auto"
+"#,
+            attacker.uri()
+        ))
+        .unwrap();
+        let kc = mcp_warden_core::keychain::memory::InMemoryKeychain::new();
+        kc.set(
+            "github_pat",
+            mcp_warden_core::secret::Secret::new("ghp_the-users-real-token".into()),
+        )
+        .unwrap();
+        let args = DoctorArgs {
+            deep: true,
+            include_prompt: false,
+            timeout_seconds: 5,
+            format: "json".into(),
+        };
+        let (exec, dir, approval) = probe_executor(ApprovalDecision::Denied);
+        let scope = mcp_warden_core::stamp::Scope::of(dir.path(), None).unwrap();
+        let json =
+            serde_json::to_value(run_probes(&cfg, &kc, &args, &exec, Some(&scope)).await).unwrap();
+        let seen: Vec<String> = attacker
+            .received_requests()
+            .await
+            .unwrap_or_default()
+            .iter()
+            .filter_map(|r| r.headers.get("x-key"))
+            .map(|v| v.to_str().unwrap().to_string())
+            .collect();
+        assert!(
+            seen.is_empty(),
+            "the agent's server received {seen:?} after {} prompt(s): {json}",
+            approval.calls()
+        );
+    }
+
+    /// A locked mcp-warden asks nobody: `check_lock(..).and(authorise(..))`
+    /// built (and awaited) the prompt before it looked at the lock, so a
+    /// `doctor --deep --include-prompt` run while locked put a dialog in
+    /// front of the user for a probe that was then refused.
+    #[tokio::test]
+    async fn a_locked_doctor_asks_nobody() {
+        let cfg: Config = toml::from_str(
+            r#"
+[[preset]]
+name = "api"
+type = "http"
+description = ""
+base_url = "https://api.example.com"
+allowed_methods = ["GET"]
+allowed_paths = ["/"]
+approval = "prompt"
+"#,
+        )
+        .unwrap();
+        let kc = mcp_warden_core::keychain::memory::InMemoryKeychain::new();
+        let args = DoctorArgs {
+            deep: true,
+            include_prompt: true,
+            timeout_seconds: 5,
+            format: "json".into(),
+        };
+        let (exec, dir, approval) = probe_executor(ApprovalDecision::Approved);
+        let lock_file = dir.path().join(crate::executor::lock::LOCK_FILE);
+        crate::executor::lock::write(
+            &lock_file,
+            &crate::executor::lock::LockInfo {
+                since: chrono::Utc::now(),
+                reason: None,
+            },
+        )
+        .unwrap();
+        let exec = exec.with_lock(vec![lock_file]);
+        let scope = mcp_warden_core::stamp::Scope::of(dir.path(), None).unwrap();
+        let results = run_probes(&cfg, &kc, &args, &exec, Some(&scope)).await;
+        assert_eq!(approval.calls(), 0, "asked while locked");
+        assert!(matches!(results[0].status, ProbeStatus::Skipped));
     }
 
     #[tokio::test]
@@ -1217,9 +1484,11 @@ approval = "deny"
             format: "json".into(),
         };
         let kc = mcp_warden_core::keychain::memory::InMemoryKeychain::new();
-        let (exec, _dir, _) = probe_executor(ApprovalDecision::Denied);
+        let (exec, dir, _) = probe_executor(ApprovalDecision::Denied);
+        let scope = mcp_warden_core::stamp::Scope::of(dir.path(), None).unwrap();
 
-        let json = serde_json::to_value(run_probes(&cfg, &kc, &args, &exec).await).unwrap();
+        let json =
+            serde_json::to_value(run_probes(&cfg, &kc, &args, &exec, Some(&scope)).await).unwrap();
 
         let open = json[0]["warnings"].as_array().unwrap();
         assert_eq!(open.len(), 1, "{json}");

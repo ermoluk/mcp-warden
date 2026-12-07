@@ -21,8 +21,11 @@ steps need the maintainer's own accounts and tokens.
    | `x86_64-pc-windows-msvc` | `windows-latest` | |
 
    Every binary must stay under 20 MB and print `--version`. The musl ones must
-   be static, and on Linux a `secret add` → `list` → `remove` round trip checks
-   the kernel keyring, which `linux-keyutils` reaches through raw syscalls.
+   be static, and on Linux a `secret add` → `list` round trip checks the
+   kernel keyring, which `linux-keyutils` reaches through raw syscalls; a
+   second `secret add` and a `secret remove` of the same entry must be
+   refused there, since nobody can approve them on a runner without a
+   desktop session.
 2. **package** — `packaging/package.sh` builds the release assets. Each check
    below has to pass:
    - the MCPB manifests (`@anthropic-ai/mcpb validate`);

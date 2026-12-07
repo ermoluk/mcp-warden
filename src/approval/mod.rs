@@ -14,6 +14,7 @@ pub mod tui;
 
 use chrono::{DateTime, Local, Timelike};
 use mcp_warden_core::approval::{ApprovalRequest, sanitise_for_prompt};
+use mcp_warden_core::config::MAX_APPROVAL_WINDOW_SECONDS;
 
 /// Button text for the approve-for-window choice: whole minutes when the
 /// window is a multiple of 60 s, seconds otherwise.
@@ -66,8 +67,18 @@ pub fn window_text(
 /// down to what the prompt shows — the minute for windows of ten minutes or
 /// more, the second otherwise — so the window ends exactly at the time on
 /// the button.
+///
+/// Never panics: a window longer than `MAX_APPROVAL_WINDOW_SECONDS` (config
+/// validation refuses one; a preset built in code can still carry it) ends
+/// at the maximum, and a time chrono cannot represent ends the window at
+/// `now` — no window rather than a longer one.
 pub fn window_deadline(now: DateTime<Local>, seconds: u64) -> DateTime<Local> {
-    let end = now + chrono::Duration::seconds(i64::try_from(seconds).unwrap_or(i64::MAX / 2));
+    let seconds = seconds.min(MAX_APPROVAL_WINDOW_SECONDS);
+    let end = i64::try_from(seconds)
+        .ok()
+        .and_then(chrono::TimeDelta::try_seconds)
+        .and_then(|d| now.checked_add_signed(d))
+        .unwrap_or(now);
     let end = end.with_nanosecond(0).unwrap_or(end);
     if shown_to_the_minute(seconds) {
         end.with_second(0).unwrap_or(end)
@@ -182,6 +193,18 @@ mod tests {
         assert_eq!(window_deadline(at(14, 22, 59), 60), at(14, 23, 59));
         let ms = at(14, 22, 10) + chrono::Duration::milliseconds(700);
         assert_eq!(window_deadline(ms, 45), at(14, 22, 55));
+    }
+
+    /// Audit 2026-12, X3: no window length panics, and one over the maximum
+    /// ends where the maximum does.
+    #[test]
+    fn a_huge_window_ends_at_the_maximum_without_panicking() {
+        let now = at(14, 22, 40);
+        let max = window_deadline(now, MAX_APPROVAL_WINDOW_SECONDS);
+        assert_eq!(max, at(14, 22, 0) + chrono::Duration::hours(24));
+        for seconds in [MAX_APPROVAL_WINDOW_SECONDS + 1, i64::MAX as u64, u64::MAX] {
+            assert_eq!(window_deadline(now, seconds), max, "{seconds}");
+        }
     }
 
     #[test]

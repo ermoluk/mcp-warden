@@ -200,7 +200,8 @@ after the preset's approval policy.
 4. **A command may set its own `approval`.** `auto` is set with
    `mcp-warden approval PRESET auto --command NAME --confirm-auto` and, like a
    preset's `auto`, counts only once a human confirmed the preset in exactly
-   that form (`preset confirm`, the A10 stamps); otherwise it runs as `prompt`.
+   that form, in that config dir (`preset confirm`, the A10 stamps);
+   otherwise it runs as `prompt`.
    A preset set to `deny` refuses every command.
 5. **Types:** `string`, `path`, `int`, `enum`. A git ref and others come later.
 6. **Named transfers for `sftp_transfer`** need their own design.

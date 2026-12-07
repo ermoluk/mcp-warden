@@ -493,3 +493,452 @@ async fn the_prompt_names_the_destination_host() {
         "db postgres 127.0.0.1 → user_by_id (1 param)"
     );
 }
+
+/// Audit 2026-12, C1. What the human approves must be what runs. The
+/// command may be up to 1024 bytes, but every transport cuts the summary
+/// (`sanitise_for_prompt`) with no marker: 480 characters in the macOS /
+/// Windows dialog and the TUI (`approval/dialog.rs`, `tui.rs`), 240 in the
+/// Linux notification (`desktop.rs`, 480 since), 600 on Telegram
+/// (`telegram.rs`). An
+/// agent puts a harmless start in view and the part that matters after it.
+/// Either the prompt shows all of it, or the call is refused unasked.
+#[tokio::test]
+async fn audit_2026_12_c1_the_prompt_shows_all_of_what_runs() {
+    use mcp_warden_core::approval::sanitise_for_prompt;
+    let h = Harness::wide_open().await;
+    let tail = "/srv/app/data/production.db";
+    let command = format!(
+        "rm -f {} {tail}",
+        (0..28)
+            .map(|i| format!("/srv/app/tmp/{i:02}.log"))
+            .collect::<Vec<_>>()
+            .join(" ")
+    );
+    assert!(command.len() <= 1024, "{}", command.len());
+    let _ = h
+        .server
+        .ssh_exec(Parameters(SshExecArgs {
+            preset_name: "box".into(),
+            command: command.clone(),
+        }))
+        .await;
+    if h.approval.calls() == 0 {
+        return; // refused before anyone was asked: fine
+    }
+    let shown = h.approval.shown.lock().unwrap();
+    let summary = &shown[0].summary;
+    assert!(summary.ends_with(tail), "{summary}");
+    for (transport, budget) in [
+        ("macOS / Windows dialog, TUI", 480),
+        ("Linux notification", 240),
+        ("Telegram", 600),
+    ] {
+        let seen = sanitise_for_prompt(summary, budget);
+        assert!(
+            seen.contains(tail),
+            "{transport} shows {} of {} characters and never `{tail}`:\n{seen}",
+            seen.chars().count(),
+            summary.chars().count()
+        );
+    }
+}
+
+/// Audit 2026-12, C1: whatever the tool, a call too long for the prompt to
+/// show in full reads no credential, asks nobody, sends nothing and is
+/// audited as `refused`; the agent is told why.
+#[tokio::test]
+async fn audit_2026_12_c1_a_call_too_long_to_show_touches_nothing() {
+    let h = Harness::wide_open().await;
+    let words = (0..30)
+        .map(|i| format!("/srv/app/tmp/{i:02}.log"))
+        .collect::<Vec<_>>()
+        .join(" ");
+    let long_path = format!("/srv/app/{}", "a".repeat(240));
+    let errors = [
+        h.server
+            .ssh_exec(Parameters(SshExecArgs {
+                preset_name: "box".into(),
+                command: format!("rm -f {words}"),
+            }))
+            .await
+            .map(|_| ())
+            .unwrap_err(),
+        h.server
+            .ssh_run(Parameters(SshRunArgs {
+                preset_name: "box".into(),
+                command: "path".into(),
+                params: BTreeMap::from([("v".to_string(), json!(long_path))]),
+            }))
+            .await
+            .map(|_| ())
+            .unwrap_err(),
+        h.server
+            .proxy_http(Parameters(ProxyHttpArgs {
+                preset_name: "web".into(),
+                path: format!("/{}", "a".repeat(240)),
+                method: "GET".into(),
+                body: None,
+                query: None,
+            }))
+            .await
+            .map(|_| ())
+            .unwrap_err(),
+        h.server
+            .sftp_transfer(Parameters(SftpTransferArgs {
+                preset_name: "box".into(),
+                direction: "get".into(),
+                remote: long_path.clone(),
+                local: crate::executor::sftp::tests::allowed_local("mcp-warden-audit-c1.txt"),
+            }))
+            .await
+            .map(|_| ())
+            .unwrap_err(),
+    ];
+    for e in &errors {
+        assert!(
+            e.message
+                .contains("too long to show in full in the approval prompt"),
+            "{e:?}"
+        );
+    }
+    h.assert_all_refused_untouched(errors.len()).await;
+}
+
+/// Audit 2026-12, C3. `the_prompt_names_the_destination_host` added the
+/// destination to the http and db prompts because an agent that edits
+/// config.toml can point a `prompt` preset at its own host. The sftp prompt
+/// named only the paths, so a `put` to an edited host looked the same.
+#[tokio::test]
+async fn audit_2026_12_c3_the_sftp_prompt_names_the_host() {
+    let h = Harness::wide_open().await;
+    let _ = h
+        .server
+        .sftp_transfer(Parameters(SftpTransferArgs {
+            preset_name: "box".into(),
+            direction: "put".into(),
+            remote: "/srv/app/report.txt".into(),
+            local: crate::executor::sftp::tests::allowed_local("mcp-warden-audit-c3.txt"),
+        }))
+        .await;
+    let shown = h.approval.shown.lock().unwrap();
+    assert_eq!(shown.len(), 1, "the call should reach the prompt");
+    assert!(
+        shown[0].summary.contains("127.0.0.1"),
+        "{}",
+        shown[0].summary
+    );
+}
+
+/// Audit 2026-12, L2. `get_secret_for_env` is the one tool that hands the
+/// agent a raw secret, and its audit event ends at `approved`: the log
+/// never says whether the value was actually revealed.
+#[tokio::test]
+async fn audit_2026_12_l2_a_revealed_secret_is_recorded_as_revealed() {
+    let mut h = Harness::wide_open().await;
+    let presets = h.server.presets.list().unwrap();
+    h.server = WardenServer::new(
+        Arc::new(FrozenSource::new(presets)),
+        h.server.executor.clone(),
+    )
+    .with_revealable(["web_tok".to_string()]);
+    h.server
+        .get_secret_for_env(Parameters(GetSecretForEnvArgs {
+            name: "web_tok".into(),
+        }))
+        .await
+        .unwrap();
+    let events = h.audit.recent(5).unwrap();
+    assert_eq!(events[0].decision, Some(AuditDecision::Approved));
+    assert!(events[0].outcome.is_some(), "{:?}", events[0]);
+}
+
+/// Audit 2026-12, L1. A call that fails after it was approved — here the
+/// keychain read, as when the user refuses the macOS keychain prompt or the
+/// secret was removed since startup — returns early with `?` and leaves an
+/// `approved` event with no outcome. Read later, the log cannot tell
+/// whether the action ran.
+#[tokio::test]
+async fn audit_2026_12_l1_every_approved_call_records_an_outcome() {
+    let http = wiremock::MockServer::start().await;
+    let presets: Vec<Preset> = toml::from_str::<mcp_warden_core::config::Config>(&format!(
+        r#"
+        [[preset]]
+        name = "gone"
+        type = "http"
+        description = "its secret is not in the keychain"
+        base_url = "{}"
+        auth = {{ type = "bearer", secret = "removed_since_startup" }}
+        allowed_methods = ["GET"]
+        allowed_paths = ["/"]
+        approval = "prompt"
+        "#,
+        http.uri()
+    ))
+    .unwrap()
+    .preset;
+    let h = Harness::with_presets(presets, http, CountingListener::start());
+    let res = h
+        .server
+        .proxy_http(Parameters(ProxyHttpArgs {
+            preset_name: "gone".into(),
+            path: "/".into(),
+            method: "GET".into(),
+            body: None,
+            query: None,
+        }))
+        .await;
+    assert!(res.is_err());
+    let events = h.audit.recent(5).unwrap();
+    assert_eq!(events[0].decision, Some(AuditDecision::Approved));
+    assert!(events[0].outcome.is_some(), "{:?}", events[0]);
+}
+
+/// L1 for every other tool that reads a secret after the approval: its
+/// approved event ends with the error the agent got, which names the
+/// secret and holds no value.
+#[tokio::test]
+async fn audit_2026_12_l1_every_tool_records_a_failed_secret_read() {
+    let tcp = CountingListener::start();
+    let presets: Vec<Preset> = toml::from_str::<mcp_warden_core::config::Config>(&format!(
+        r#"
+        [[preset]]
+        name = "box"
+        type = "ssh"
+        description = "its key is not in the keychain"
+        host = "127.0.0.1"
+        port = {port}
+        user = "u"
+        secret = "gone_key"
+        allowed_commands = ["uptime"]
+        allow_sftp = true
+        sftp_allowed_paths = ["/srv/app/"]
+        approval = "prompt"
+
+        [[preset.commands]]
+        name = "word"
+        description = "x"
+        template = "echo {{v}}"
+        params.v = {{ type = "string", pattern = "[a-z]+" }}
+
+        [[preset]]
+        name = "pg"
+        type = "postgres"
+        description = "its password is not in the keychain"
+        host = "127.0.0.1"
+        port = {port}
+        user = "u"
+        secret = "gone_pw"
+        database = "db"
+        approval = "prompt"
+
+        [[preset.queries]]
+        name = "one"
+        template = "select 1"
+        "#,
+        port = tcp.port,
+    ))
+    .unwrap()
+    .preset;
+    let h = Harness::with_presets(presets, wiremock::MockServer::start().await, tcp);
+    let server = WardenServer::new(
+        Arc::new(FrozenSource::new(h.server.presets.list().unwrap())),
+        h.server.executor.clone(),
+    )
+    .with_revealable(["gone_pw".to_string()]);
+    let errors = [
+        server
+            .ssh_exec(Parameters(SshExecArgs {
+                preset_name: "box".into(),
+                command: "uptime".into(),
+            }))
+            .await
+            .map(drop),
+        server
+            .ssh_run(Parameters(SshRunArgs {
+                preset_name: "box".into(),
+                command: "word".into(),
+                params: BTreeMap::from([("v".to_string(), json!("hi"))]),
+            }))
+            .await
+            .map(drop),
+        server
+            .sftp_transfer(Parameters(SftpTransferArgs {
+                preset_name: "box".into(),
+                direction: "get".into(),
+                remote: "/srv/app/x.txt".into(),
+                local: crate::executor::sftp::tests::allowed_local("mcp-warden-audit-l1.txt"),
+            }))
+            .await
+            .map(drop),
+        server
+            .db_query(Parameters(DbQueryArgs {
+                preset_name: "pg".into(),
+                query_name: "one".into(),
+                params: vec![],
+            }))
+            .await
+            .map(drop),
+        server
+            .get_secret_for_env(Parameters(GetSecretForEnvArgs {
+                name: "gone_pw".into(),
+            }))
+            .await
+            .map(drop),
+    ];
+    assert!(errors.iter().all(Result::is_err), "{errors:?}");
+    assert_eq!(h.tcp.accepted(), 0, "nothing connected without its secret");
+    let events = h.audit.recent(10).unwrap();
+    assert_eq!(events.len(), errors.len());
+    for e in &events {
+        assert_eq!(e.decision, Some(AuditDecision::Approved), "{e:?}");
+        let Some(mcp_warden_core::audit::AuditOutcome::Err { message }) = &e.outcome else {
+            panic!("no error outcome: {e:?}");
+        };
+        assert!(message.contains("missing secret"), "{e:?}");
+    }
+}
+
+/// An approval transport that holds its answer until the test releases it.
+struct HeldApproval(tokio::sync::Semaphore);
+
+#[async_trait::async_trait]
+impl mcp_warden_core::approval::ApprovalTransport for HeldApproval {
+    async fn request(
+        &self,
+        _req: mcp_warden_core::approval::ApprovalRequest,
+    ) -> mcp_warden_core::error::Result<ApprovalDecision> {
+        let _ = self.0.acquire().await;
+        Ok(ApprovalDecision::Approved)
+    }
+}
+
+/// Audit 2026-12, Q3. The client cancels a call (`notifications/cancelled`)
+/// while its prompt is still open — the user switched tasks, the agent gave
+/// up. A late "Approve" must not run a request nobody is waiting for any
+/// more, and the audit log must still say how the call ended.
+#[tokio::test]
+async fn audit_2026_12_q3_a_cancelled_call_does_not_run() {
+    use rmcp::ServiceExt;
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+    let http = wiremock::MockServer::start().await;
+    wiremock::Mock::given(wiremock::matchers::any())
+        .respond_with(wiremock::ResponseTemplate::new(200))
+        .mount(&http)
+        .await;
+    let presets: Vec<Preset> = toml::from_str::<mcp_warden_core::config::Config>(&format!(
+        r#"
+        [[preset]]
+        name = "web"
+        type = "http"
+        description = "web"
+        base_url = "{}"
+        auth = {{ type = "bearer", secret = "web_tok" }}
+        allowed_methods = ["POST"]
+        allowed_paths = ["/deploy"]
+        approval = "prompt"
+        "#,
+        http.uri()
+    ))
+    .unwrap()
+    .preset;
+    let dir = tempfile::tempdir().unwrap();
+    let held = Arc::new(HeldApproval(tokio::sync::Semaphore::new(0)));
+    let audit = Arc::new(LocalSqlite::open(&dir.path().join("audit.db")).unwrap());
+    let executor = Arc::new(ActionExecutor::new(
+        crate::testutil::CountingKeychain::with(SECRETS),
+        held.clone(),
+        None,
+        audit.clone(),
+    ));
+    let server = WardenServer::new(Arc::new(FrozenSource::new(presets)), executor);
+    let (client, server_io) = tokio::io::duplex(1 << 20);
+    let (server_read, server_write) = tokio::io::split(server_io);
+    tokio::spawn(async move {
+        if let Ok(running) = server.serve((server_read, server_write)).await {
+            let _ = running.waiting().await;
+        }
+    });
+    let (client_read, mut client_write) = tokio::io::split(client);
+    let mut lines = BufReader::new(client_read).lines();
+    let mut send = async |msg: Value| {
+        client_write
+            .write_all(format!("{msg}\n").as_bytes())
+            .await
+            .unwrap();
+    };
+    send(
+        json!({ "jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {
+        "protocolVersion": "2025-11-25", "capabilities": {},
+        "clientInfo": { "name": "q3", "version": "0" } } }),
+    )
+    .await;
+    let _ = lines.next_line().await.unwrap();
+    send(json!({ "jsonrpc": "2.0", "method": "notifications/initialized" })).await;
+    send(
+        json!({ "jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {
+        "name": "proxy_http",
+        "arguments": { "preset_name": "web", "path": "/deploy", "method": "POST" } } }),
+    )
+    .await;
+    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    send(
+        json!({ "jsonrpc": "2.0", "method": "notifications/cancelled",
+        "params": { "requestId": 2, "reason": "user stopped the agent" } }),
+    )
+    .await;
+    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    held.0.add_permits(1); // the late "Approve"
+    tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+    let ran = http.received_requests().await.unwrap_or_default().len();
+    let events = audit.recent(5).unwrap();
+    assert_eq!(ran, 0, "the cancelled call ran; audit: {events:?}");
+    assert!(events[0].outcome.is_some(), "{:?}", events[0]);
+    assert_eq!(events[0].decision, None, "nobody decided");
+    assert_eq!(
+        events[0].outcome,
+        Some(mcp_warden_core::audit::AuditOutcome::Err {
+            message: crate::executor::NOT_DECIDED.into()
+        })
+    );
+}
+
+/// Audit 2026-12, X3. `approval_window_seconds` has no upper bound — in
+/// config.toml or through `mcp-warden approval <p> prompt --window N` —
+/// and building the prompt's "until …" time panics in chrono for a large
+/// one. The call must end with an answer, not a panic in its task.
+#[tokio::test]
+async fn audit_2026_12_x3_a_huge_approval_window_does_not_panic() {
+    let http = wiremock::MockServer::start().await;
+    let presets: Vec<Preset> = toml::from_str::<mcp_warden_core::config::Config>(&format!(
+        r#"
+        [[preset]]
+        name = "web"
+        type = "http"
+        description = "web"
+        base_url = "{}"
+        auth = {{ type = "bearer", secret = "web_tok" }}
+        allowed_methods = ["GET"]
+        allowed_paths = ["/"]
+        approval = "prompt"
+        approval_window_seconds = 9223372036854775807
+        "#,
+        http.uri()
+    ))
+    .unwrap()
+    .preset;
+    let h = Harness::with_presets(presets, http, CountingListener::start());
+    let server = h.server.clone();
+    let call = tokio::spawn(async move {
+        let _ = server
+            .proxy_http(Parameters(ProxyHttpArgs {
+                preset_name: "web".into(),
+                path: "/".into(),
+                method: "GET".into(),
+                body: None,
+                query: None,
+            }))
+            .await;
+    })
+    .await;
+    assert!(call.is_ok(), "the call's task panicked: {call:?}");
+}

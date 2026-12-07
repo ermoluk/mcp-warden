@@ -7,8 +7,9 @@ use rmcp::{
     ErrorData as McpError, ServerHandler,
     handler::server::wrapper::{Json, Parameters},
     model::{
-        Implementation, InitializeRequestParams, InitializeResult, ProtocolVersion,
-        ServerCapabilities, ServerConfig,
+        CacheScope, CallToolRequestParams, CallToolResponse, Implementation,
+        InitializeRequestParams, InitializeResult, ListToolsResult, PaginatedRequestParams,
+        ProtocolVersion, ResultType, ServerCapabilities, ServerConfig,
     },
     service::{RequestContext, RoleServer},
     tool, tool_handler, tool_router,
@@ -29,8 +30,13 @@ pub struct WardenServer {
     revealable: Arc<std::collections::HashSet<String>>,
     /// The tools served: the static ones from `#[tool_router]` and the
     /// ones generated from the presets' named commands, built once in
-    /// [`WardenServer::new`]. `#[tool_handler]` lists and calls through it.
+    /// [`WardenServer::new`]. `list_tools` and `call_tool` go through it.
     tool_router: rmcp::handler::server::router::tool::ToolRouter<Self>,
+    /// The client, as the session's first `initialize` named it (`name
+    /// version`). Unset until then, and no tool is listed or called: the
+    /// audit log names the client of every call. Set once; a repeated
+    /// `initialize` is refused and renames nothing.
+    client: Arc<std::sync::OnceLock<String>>,
 }
 
 #[derive(Debug, Clone, Serialize, rmcp::schemars::JsonSchema)]
@@ -124,6 +130,7 @@ impl WardenServer {
             executor,
             revealable: Arc::new(revealable),
             tool_router: Self::tool_router() + super::generated::router(&listed),
+            client: Arc::default(),
         }
     }
 
@@ -307,7 +314,8 @@ impl WardenServer {
             );
             return Err(McpError::invalid_params(msg, None));
         }
-        self.executor
+        let call = self
+            .executor
             .authorise(
                 &virtual_preset,
                 "get_secret_for_env",
@@ -324,14 +332,29 @@ impl WardenServer {
                 }
                 other => McpError::internal_error(other.to_string(), None),
             })?;
-        let secret = self
-            .executor
-            .keychain
-            .get(&args.name)
-            .map_err(|e| McpError::internal_error(e.to_string(), None))?
-            .ok_or_else(|| {
-                McpError::invalid_params(format!("secret '{}' not found", args.name), None)
-            })?;
+        // The log says whether the value was handed over (audit 2026-12,
+        // L2) — never the value itself. The errors name the secret only.
+        let secret = match self.executor.keychain.get(&args.name) {
+            Ok(Some(secret)) => secret,
+            Ok(None) => {
+                call.fail(&mcp_warden_core::error::WardenError::MissingSecret {
+                    preset: virtual_preset.name.clone(),
+                    secret: args.name.clone(),
+                });
+                return Err(McpError::invalid_params(
+                    format!("secret '{}' not found", args.name),
+                    None,
+                ));
+            }
+            Err(e) => {
+                call.fail(&e);
+                return Err(McpError::internal_error(e.to_string(), None));
+            }
+        };
+        // Recorded before it is handed over: a reveal the log cannot hold
+        // is not made.
+        call.ok(200)
+            .map_err(|e| McpError::internal_error(e.to_string(), None))?;
         let value = secret.expose().to_string();
         Ok(Json(GetSecretForEnvResponse { value }))
     }
@@ -374,7 +397,8 @@ impl WardenServer {
     /// credential is read. Values are single words without spaces or shell
     /// syntax and may not start with `-`. Returns stdout, stderr and
     /// exit_code. Host key verified against known_hosts. The approval
-    /// prompt shows the full command. If the user previously approved a
+    /// prompt shows the full command; a call too long to show in full is
+    /// refused before anyone is asked. If the user previously approved a
     /// time-boxed window for this command, the call proceeds without a new
     /// prompt and is recorded as 'windowed' in the audit log. Every call is
     /// recorded to the audit log.
@@ -427,7 +451,7 @@ impl WardenServer {
                 self.executor.record_refused(
                     &args.preset_name,
                     "sftp_transfer",
-                    &summary::sftp(&args.direction, &args.remote, &args.local),
+                    &summary::sftp(&args.direction, None, &args.remote, &args.local),
                     &mcp_warden_core::error::WardenError::Validation(msg.clone()),
                 );
                 return Err(McpError::invalid_params(msg, None));
@@ -437,7 +461,7 @@ impl WardenServer {
             .find_preset(
                 &args.preset_name,
                 "sftp_transfer",
-                &summary::sftp(&args.direction, &args.remote, &args.local),
+                &summary::sftp(&args.direction, None, &args.remote, &args.local),
             )
             .await?;
         let resp =
@@ -475,6 +499,22 @@ impl WardenServer {
 }
 
 impl WardenServer {
+    /// Refuse any request but `initialize` (and `ping`) until the client has
+    /// introduced itself. rmcp 3.9 opens a session without `initialize`
+    /// for a first request whose `_meta` names a protocol version and the
+    /// client's capabilities, its name optional; served, such a session's
+    /// calls would be audited without a client (audit 2026-12, M1).
+    fn require_initialized(&self) -> Result<(), McpError> {
+        if self.client.get().is_some() {
+            return Ok(());
+        }
+        Err(McpError::invalid_request(
+            "send `initialize` first: mcp-warden lists and runs tools only for a client that \
+             has introduced itself",
+            None,
+        ))
+    }
+
     /// Look up the preset the agent named. An unknown name, or a preset
     /// whose access window (`preset grant`) has ended, is refused and
     /// audited like any other refusal, so the log shows what the agent
@@ -604,21 +644,80 @@ fn map_warden_err(e: mcp_warden_core::error::WardenError) -> McpError {
 impl ServerHandler for WardenServer {
     /// Record which client connected, so every audit event of this session
     /// names it. The name and version come from the client: sanitised and
-    /// capped like any other text shown to the user.
+    /// capped like any other text shown to the user. The first
+    /// `initialize` wins: a repeat is refused and changes nothing, so a
+    /// client cannot rename itself halfway through the session's log
+    /// (audit 2026-12, M2).
     async fn initialize(
         &self,
         request: InitializeRequestParams,
         context: RequestContext<RoleServer>,
     ) -> Result<InitializeResult, McpError> {
-        self.executor.audit.set_client(&client_label(
-            &request.client_info.name,
-            &request.client_info.version,
-        ));
-        let result = self.negotiate_initialize(&request);
+        let result = self.negotiate_initialize(&request)?;
+        let label = client_label(&request.client_info.name, &request.client_info.version);
+        let mut first = false;
+        self.client.get_or_init(|| {
+            first = true;
+            self.executor.audit.set_client(&label);
+            label
+        });
+        if !first {
+            return Err(McpError::invalid_request(
+                "this session is already initialized; a second `initialize` changes nothing",
+                None,
+            ));
+        }
         if context.peer.peer_info().is_none() {
             context.peer.set_peer_info(request);
         }
-        result
+        Ok(result)
+    }
+
+    /// The tools, once the client has introduced itself (`initialize`).
+    async fn list_tools(
+        &self,
+        _request: Option<PaginatedRequestParams>,
+        context: RequestContext<RoleServer>,
+    ) -> Result<ListToolsResult, McpError> {
+        self.require_initialized()?;
+        let supports_cache_hints = context
+            .protocol_version()
+            .is_some_and(|version| version >= ProtocolVersion::V_2026_07_28);
+        Ok(ListToolsResult {
+            result_type: Some(ResultType::COMPLETE),
+            tools: self.tool_router.list_all(),
+            meta: None,
+            next_cursor: None,
+            ttl_ms: supports_cache_hints.then_some(0),
+            cache_scope: supports_cache_hints.then_some(CacheScope::Public),
+        })
+    }
+
+    /// Call a tool, once the client has introduced itself (`initialize`).
+    ///
+    /// A call the client cancels (`notifications/cancelled`) is dropped
+    /// where it stands: rmcp only cancels `context.ct`, so without this a
+    /// call waiting for approval ran when a late Approve came, for nobody
+    /// (audit 2026-12, Q3). Dropped before the approval it never runs, and
+    /// the prompt goes with it (a dialog's process is killed, a Telegram
+    /// message loses its buttons); dropped while it runs, the request in
+    /// flight is abandoned. Either way its audit event gets its outcome from
+    /// the `Authorised` guard. rmcp sends no response to a cancelled request.
+    async fn call_tool(
+        &self,
+        request: CallToolRequestParams,
+        context: RequestContext<RoleServer>,
+    ) -> Result<CallToolResponse, McpError> {
+        self.require_initialized()?;
+        let cancelled = context.ct.clone();
+        let call = rmcp::handler::server::tool::ToolCallContext::new(self, request, context);
+        tokio::select! {
+            biased;
+            () = cancelled.cancelled() => {
+                Err(McpError::invalid_request("cancelled by the client", None))
+            }
+            result = self.tool_router.call(call) => result,
+        }
     }
 
     /// Only the protocol versions that open with `initialize`, the one

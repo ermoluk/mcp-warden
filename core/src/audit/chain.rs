@@ -699,15 +699,20 @@ mod tests {
             )
             .unwrap();
         }
-        // Two processes open it at once: one genesis.
+        // Two processes open it at once: one genesis. One may wait past the
+        // busy timeout on a slow disk (Windows CI, audit 2026-12 W1); in
+        // production that open fails closed and the next start works, so
+        // try again, as the parallel-writer tests do.
         let opens: Vec<_> = (0..2)
             .map(|_| {
                 let path = path.clone();
-                std::thread::spawn(move || LocalSqlite::open(&path).map(drop))
+                std::thread::spawn(move || {
+                    crate::audit::until_unlocked(|| LocalSqlite::open(&path).map(drop))
+                })
             })
             .collect();
         for o in opens {
-            o.join().unwrap().unwrap();
+            o.join().unwrap();
         }
         let s = LocalSqlite::open(&path).unwrap();
         two_calls(&s);

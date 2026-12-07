@@ -16,5 +16,5 @@ fuzz_target!(|text: &str| {
     }
     let _ = cfg.validate(&kc);
     let mut presets = cfg.preset.clone();
-    let _ = mcp_warden_core::stamp::demote_unconfirmed_auto(&mut presets, &kc);
+    let _ = mcp_warden_core::stamp::demote_unconfirmed_auto(&mut presets, &kc, None);
 });

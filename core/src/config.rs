@@ -88,6 +88,38 @@ pub struct TelegramConfig {
     pub desktop_fallback: bool,
 }
 
+impl TelegramConfig {
+    /// The section names a keychain entry that exists and is not one of
+    /// mcp-warden's own records, and a chat.
+    pub fn validate(&self, kc: &dyn KeychainStore) -> Result<()> {
+        if self.bot_token_secret.is_empty() {
+            return Err(WardenError::Validation(
+                "approval.telegram.bot_token_secret is empty".into(),
+            ));
+        }
+        if crate::stamp::is_reserved_name(&self.bot_token_secret) {
+            return Err(WardenError::Validation(format!(
+                "approval.telegram.bot_token_secret '{}' is reserved for mcp-warden's own \
+                 records",
+                self.bot_token_secret
+            )));
+        }
+        if self.chat_id == 0 {
+            return Err(WardenError::Validation(
+                "approval.telegram.chat_id is zero — expected a numeric Telegram chat id".into(),
+            ));
+        }
+        if kc.get(&self.bot_token_secret)?.is_none() {
+            return Err(WardenError::Validation(format!(
+                "approval.telegram.bot_token_secret refers to keychain entry '{}' which is not \
+                 present — run: mcp-warden secret add {}",
+                self.bot_token_secret, self.bot_token_secret
+            )));
+        }
+        Ok(())
+    }
+}
+
 #[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct Preset {
     pub name: String,
@@ -104,9 +136,10 @@ pub struct Preset {
     pub allowed_methods: Vec<String>,
     pub approval: ApprovalPolicy,
     /// Cap (in seconds) for an approve-for-window option in approval
-    /// prompts. `None` (the default) means windowing is disabled for this
-    /// preset — every call requires a fresh prompt. Only meaningful when
-    /// `approval = "prompt"`; ignored for `auto` and `deny`.
+    /// prompts, at most `MAX_APPROVAL_WINDOW_SECONDS`. `None` (the default)
+    /// means windowing is disabled for this preset — every call requires a
+    /// fresh prompt. Only meaningful when `approval = "prompt"`; ignored for
+    /// `auto` and `deny`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub approval_window_seconds: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -185,6 +218,20 @@ impl Preset {
         match &self.auth {
             Some(auth) => auth.revealable(),
             None => self.secret_names(),
+        }
+    }
+
+    /// The keychain entry of an OAuth2 refresh token (grant =
+    /// "refresh_token"): the one entry a call writes, when the provider
+    /// rotates the token (`stamp::record_refresh_token` says where).
+    pub fn refresh_token_entry(&self) -> Option<&str> {
+        match &self.auth {
+            Some(Auth::Oauth2 {
+                grant: OAuth2Grant::RefreshToken,
+                refresh_token,
+                ..
+            }) => refresh_token.as_deref(),
+            _ => None,
         }
     }
 
@@ -509,6 +556,12 @@ fn is_loopback(host: &url::Host<&str>) -> bool {
     }
 }
 
+/// The longest approval window a preset may offer (`approval_window_seconds`,
+/// `mcp-warden approval <p> prompt --window N`): 24 hours. One
+/// approve-for-window answer covers every call of that kind until it ends,
+/// so windows are meant to be minutes; anything longer is refused.
+pub const MAX_APPROVAL_WINDOW_SECONDS: u64 = 24 * 60 * 60;
+
 impl Config {
     pub fn load_and_validate(path: &Path, kc: &dyn KeychainStore) -> Result<Self> {
         let raw = std::fs::read_to_string(path).map_err(WardenError::Io)?;
@@ -544,6 +597,15 @@ impl Config {
                     p.name
                 )));
             }
+            if let Some(n) = p.approval_window_seconds
+                && n > MAX_APPROVAL_WINDOW_SECONDS
+            {
+                return Err(WardenError::Validation(format!(
+                    "preset '{}': approval_window_seconds = {n} is longer than the maximum of \
+                     {MAX_APPROVAL_WINDOW_SECONDS} (24 hours)",
+                    p.name
+                )));
+            }
             if p.preset_type != PresetType::Ssh
                 && (!p.commands.is_empty() || p.expose_as_tools || p.max_output_bytes.is_some())
             {
@@ -566,31 +628,7 @@ impl Config {
         if let Some(approval) = &self.approval
             && let Some(tg) = &approval.telegram
         {
-            if tg.bot_token_secret.is_empty() {
-                return Err(WardenError::Validation(
-                    "approval.telegram.bot_token_secret is empty".into(),
-                ));
-            }
-            if crate::stamp::is_reserved_name(&tg.bot_token_secret) {
-                return Err(WardenError::Validation(format!(
-                    "approval.telegram.bot_token_secret '{}' is reserved for mcp-warden's own \
-                     records",
-                    tg.bot_token_secret
-                )));
-            }
-            if tg.chat_id == 0 {
-                return Err(WardenError::Validation(
-                    "approval.telegram.chat_id is zero — expected a numeric Telegram chat id"
-                        .into(),
-                ));
-            }
-            if kc.get(&tg.bot_token_secret)?.is_none() {
-                return Err(WardenError::Validation(format!(
-                    "approval.telegram.bot_token_secret refers to keychain entry '{}' which is not present — \
-                     run: mcp-warden secret add {}",
-                    tg.bot_token_secret, tg.bot_token_secret
-                )));
-            }
+            tg.validate(kc)?;
         }
         Ok(())
     }
@@ -1386,6 +1424,38 @@ mod tests {
         kc.set("k", Secret::new("v".into())).unwrap();
         cfg.validate(&kc).unwrap();
         assert_eq!(cfg.preset[0].approval_window_seconds, Some(1800));
+    }
+
+    /// Audit 2026-12, X3: a window longer than the maximum is refused at
+    /// startup; the maximum itself is fine.
+    #[test]
+    fn approval_window_seconds_above_the_maximum_is_refused() {
+        let kc = InMemoryKeychain::new();
+        kc.set("k", Secret::new("v".into())).unwrap();
+        let with_window = |n: u64| -> Config {
+            toml::from_str(&format!(
+                r#"
+                [[preset]]
+                name = "windowed"
+                type = "http"
+                description = "x"
+                base_url = "https://api.example.com"
+                auth = {{ type = "bearer", secret = "k" }}
+                allowed_methods = ["GET"]
+                approval = "prompt"
+                approval_window_seconds = {n}
+                "#
+            ))
+            .unwrap()
+        };
+        with_window(MAX_APPROVAL_WINDOW_SECONDS)
+            .validate(&kc)
+            .unwrap();
+        for n in [MAX_APPROVAL_WINDOW_SECONDS + 1, i64::MAX as u64] {
+            let err = with_window(n).validate(&kc).unwrap_err().to_string();
+            assert!(err.contains("approval_window_seconds"), "{err}");
+            assert!(err.contains("86400"), "{err}");
+        }
     }
 
     #[test]

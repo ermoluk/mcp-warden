@@ -69,6 +69,10 @@ impl ApprovalTransport for OsascriptApproval {
             .args(dialog_args(&req, window.as_deref()));
         dialog::run(cmd, "osascript", &req, self.grace, window.as_deref()).await
     }
+
+    fn max_summary_chars(&self) -> usize {
+        dialog::MAX_SUMMARY_CHARS
+    }
 }
 
 /// Arguments for `osascript`: the script as `-e` lines, then its `argv`.
@@ -215,6 +219,26 @@ mod tests {
         r.timeout = Duration::from_millis(200);
         let d = reply("sleep 30", r).await.unwrap();
         assert_eq!(d, ApprovalDecision::Timeout);
+    }
+
+    /// Audit 2026-12, Q3. A call the client cancels is dropped with its
+    /// prompt: the dialog's process is killed, so a stale dialog cannot be
+    /// answered after its request is gone.
+    #[tokio::test]
+    async fn a_dropped_request_kills_the_dialog() {
+        let dir = tempfile::tempdir().unwrap();
+        let answered = dir.path().join("answered");
+        let t = fake(
+            dir.path(),
+            &format!(
+                "sleep 1\ntouch '{}'\necho 'Approve once'",
+                answered.display()
+            ),
+        );
+        let asked = tokio::time::timeout(Duration::from_millis(300), t.request(req())).await;
+        assert!(asked.is_err(), "the dialog was still open when dropped");
+        tokio::time::sleep(Duration::from_millis(1500)).await;
+        assert!(!answered.exists(), "the dialog outlived its request");
     }
 
     #[tokio::test]

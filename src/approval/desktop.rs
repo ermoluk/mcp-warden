@@ -13,13 +13,28 @@ use mcp_warden_core::error::{Result, WardenError};
 /// `cli::mcp::desktop_transport`).
 pub struct DesktopApproval;
 
+/// The most characters of the summary the notification shows; a longer call
+/// is refused before it is asked (`ApprovalTransport::max_summary_chars`).
+/// The same as the dialogs and the TUI: at 240, the first launch of a
+/// wrapped server (full program path, args, keys, `PATH`) or the
+/// confirmation of a preset with a few allowed paths would not fit, and on
+/// Linux without Telegram the notification is the only prompt that may
+/// confirm them. Some notification daemons collapse a long body until it is
+/// expanded (threat model R1).
+const MAX_SUMMARY_CHARS: usize = 480;
+
+/// The notification's body, built from sanitised parts.
+fn body(req: &ApprovalRequest) -> String {
+    let preset = sanitise_for_prompt(&req.preset, 64);
+    let action = sanitise_for_prompt(&req.action, 32);
+    let summary = sanitise_for_prompt(&req.summary, MAX_SUMMARY_CHARS);
+    format!("{action} → {preset}\n{summary}")
+}
+
 #[async_trait]
 impl ApprovalTransport for DesktopApproval {
     async fn request(&self, req: ApprovalRequest) -> Result<ApprovalDecision> {
-        let preset = sanitise_for_prompt(&req.preset, 64);
-        let action = sanitise_for_prompt(&req.action, 32);
-        let summary = sanitise_for_prompt(&req.summary, 240);
-        let body = format!("{action} → {preset}\n{summary}");
+        let body = body(&req);
         let timeout_ms: i32 = req
             .timeout
             .as_millis()
@@ -68,5 +83,26 @@ impl ApprovalTransport for DesktopApproval {
         .await
         .map_err(|e| WardenError::Executor(e.to_string()))??;
         Ok(res)
+    }
+
+    fn max_summary_chars(&self) -> usize {
+        MAX_SUMMARY_CHARS
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Audit 2026-12, C1: the notification shows every character of a
+    /// summary as long as the budget it reports, and cuts one longer.
+    #[test]
+    fn the_notification_shows_a_summary_as_long_as_its_budget() {
+        let budget = DesktopApproval.max_summary_chars();
+        let at = "s".repeat(budget);
+        let req = ApprovalRequest::new("p".into(), "ssh_exec".into(), at.clone());
+        assert!(body(&req).ends_with(&format!("\n{at}")));
+        let req = ApprovalRequest::new("p".into(), "ssh_exec".into(), format!("{at}!"));
+        assert!(!body(&req).contains('!'));
     }
 }

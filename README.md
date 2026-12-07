@@ -129,26 +129,27 @@ mcp-warden run github               # what the rewired entry runs: the server, w
 | Command                                    | Description                                              |
 |--------------------------------------------|----------------------------------------------------------|
 | `mcp-warden init`                          | Create the config directory and a template config        |
-| `mcp-warden secret add <name>`             | Store a secret (value read from stdin, never argv)       |
+| `mcp-warden secret add <name>`             | Store a secret (value read from stdin, never argv); replacing one that exists asks first in the approval prompt |
 | `mcp-warden secret list`                   | List secret names (never values)                         |
-| `mcp-warden secret remove <name>`          | Delete a secret from the keychain                        |
+| `mcp-warden secret remove <name>`          | Delete a secret from the keychain, after you approve it in the approval prompt |
 | `mcp-warden preset add <name> ...`         | Define a preset (`--confirm-auto` required for `auto`, then an approval prompt confirms it) |
-| `mcp-warden preset confirm [name]...`      | Confirm `auto` presets through the approval prompt; an edited `auto` preset asks until confirmed again |
+| `mcp-warden preset confirm [name]...`      | Confirm `auto` presets through the approval prompt; an edited `auto` preset asks until confirmed again, and a confirmation holds only in the config dir it was made in |
 | `mcp-warden preset list`                   | Show all presets                                         |
 | `mcp-warden preset test <name>`            | Validate a preset against the current keychain           |
 | `mcp-warden preset test <name> GET /path`  | Policy simulator: would this call be allowed, and why? Sends nothing (`--command`, `--get`/`--put`, `--query` for other tools) |
 | `mcp-warden preset grant <name> --for 1h`  | Time-limited access: calls are refused after the window (`--permanent` clears it) |
 | `mcp-warden preset revoke <name>`          | End access to a preset now (next server start; `lock` for immediately) |
-| `mcp-warden lock [--reason …]`             | Kill switch: every MCP server refuses every call from its next one on (or send `/lock` to the Telegram bot) |
+| `mcp-warden lock [--reason …]`             | Kill switch: every MCP server, whatever config dir it was started on, refuses every call from its next one on (or send `/lock` to the Telegram bot) |
 | `mcp-warden approval telegram-test`        | Check the Telegram setup: token, chat, a test prompt you answer |
-| `mcp-warden unlock`                        | Remove the lock after a human approves it in the dialog / Telegram |
+| `mcp-warden approval telegram-confirm`     | Confirm `[approval.telegram]` in the desktop prompt; until then, and after any edit to it, Telegram is not used (`--without-desktop` on a headless Linux box: trust on first use) |
+| `mcp-warden unlock`                        | Remove the lock (this config dir's and the account-wide one) after a human approves it in the dialog / Telegram |
 | `mcp-warden scan`                          | Find plaintext keys in MCP client configs and `.env` files (never prints values) |
 | `mcp-warden import`                        | Move the keys `scan` found into the keychain and point the client at `mcp-warden run` |
 | `mcp-warden server add <name> --env VAR [--path DIRS] -- <cmd…>` | Wrap another MCP server; its key is read from stdin into the keychain |
 | `mcp-warden run <name>`                    | Launch a wrapped MCP server with its keys injected (use as the client's command) |
 | `mcp-warden preset scaffold <template>` *(v0.3.0)* | Generate a preset from a built-in template (`--list` to discover) |
 | `mcp-warden preset from-openapi <src>` *(v0.3.0)* | Bootstrap a preset from an OpenAPI 3.x spec (URL or file) |
-| `mcp-warden approval <preset> <policy> [--window N]` | Set approval policy; `--window N` (sec) enables time-boxed approvals for `prompt` |
+| `mcp-warden approval <preset> <policy> [--window N]` | Set approval policy; `--window N` (sec, at most 86400) enables time-boxed approvals for `prompt` |
 | `mcp-warden audit [--last N \| --since T] [--decision D]…` | Read-only view of the audit log (append-only by design), with what the agent asked for — including refused calls — and which MCP client and session made each call. `--decision refused --decision failed` shows only those decisions; `--window N` shows approval #N and every call that ran inside the window it opened |
 | `mcp-warden audit verify [--format json]` | Check the audit log's hash chain and every event against it, and the log against its anchor in the keychain; names what was changed, deleted, cut short or rewritten. Exit code 1 if anything does not hold |
 | `mcp-warden doctor [--deep]` *(v0.3.0 for `--deep`)* | Diagnostic summary; `--deep` runs safe read-only HTTP probes per preset |
@@ -178,24 +179,25 @@ Restart Claude Code and run `/mcp-warden:setup`. If you previously added the ser
 
 Other MCP clients: see [`docs/claude-code-setup.md`](docs/claude-code-setup.md) and [`docs/cursor-setup.md`](docs/cursor-setup.md) for manual setup.
 
-## What's new in v0.6.1
+## What's new in v0.6.2
 
-A security release from an audit of 0.6.0. Its theme was the environment an mcp-warden process starts in: it belongs to whoever starts the process, an agent included, and several security checks read it. Upgrade.
+A security release from an audit of 0.6.1. Its theme: an agent that can run mcp-warden's CLI also chooses how it runs — in a terminal it holds, on a config dir of its own, as a server of its own — and several decisions meant for you could be made by it. Upgrade.
 
-- **`mcp-warden run` ignores the caller's `PATH`, environment and working directory.** A wrapped server's command is found in its entry's own `path` (or a fixed default), the server starts with a cleared environment in your home directory, and the program the command resolves to is part of what you confirm. `PATH=./bin:$PATH mcp-warden run github` or `NODE_OPTIONS=…` can no longer hand the server's key to other code.
-- **Windows: the approval dialog is the system's own PowerShell,** found through the OS rather than `SystemRoot`, so no other program can answer your prompts.
-- **SFTP's protected locations** (`~/.ssh`, shell startup files, agent configs) follow your real home directory, not `$HOME`.
-- **Plain-http credentials never go through a proxy** (loopback `http://` presets, OAuth2 token endpoints, `doctor --deep`).
-- **`preset from-openapi` handles templated paths** (`/pets/{id}` becomes `/pets/[^/]+`), escapes everything else, and prints the allow-list it generated.
-- **Plus:** SQLite 3.54 (RUSTSEC-2026-0459) and readable `mcp-warden audit` output.
+- **Confirmations are yours again.** `preset confirm`, the first `run` of a wrapped server, `approval … auto --confirm-auto` and `unlock` never ask in the terminal (an agent can hold one), and `MCP_WARDEN_APPROVAL_TRANSPORT=tui` no longer replaces the macOS or Windows dialog.
+- **Telegram answers only once you confirm it.** Your `[approval.telegram]` settings count after `mcp-warden approval telegram-confirm`, asked through the desktop prompt; settings an agent wrote are ignored.
+- **The prompt shows all of what runs.** A call too long to show in full is refused before anyone is asked, instead of being cut off in the prompt.
+- **`mcp-warden lock` stops every server,** including one started on another config dir, and a confirmation holds only in the config dir it was made in.
+- **`doctor --deep` probes only what the server would serve:** an unconfirmed `auto` preset is not probed unasked.
+- **Plus:** secrets stay out of debug logs whatever `RUST_LOG` says; every approved call records its outcome; a cancelled call is dropped with its prompt; replacing or removing a stored key asks; `import` never overwrites one; the sftp prompt names the host; an OAuth2 rotation writes back only over its own refresh token, and servers on different config dirs take turns spending it; dependency updates.
 
 **After upgrading:**
 
-1. Each wrapped server asks for confirmation once more on its next launch, naming the program by its full path.
-2. If a wrapped server's command lives outside the default path (nvm, asdf, volta), add it again with `mcp-warden server add NAME --force --path "$PATH" --env VAR -- …`, or give the command as an absolute path. `mcp-warden doctor` names any server whose command it cannot find.
-3. `preset from-openapi --approval auto` now needs `--confirm-auto`.
+1. If you use Telegram approvals, run `mcp-warden approval telegram-confirm` once. Until then prompts go to the desktop.
+2. If your config dir is not the default one (a custom `MCP_WARDEN_CONFIG_DIR`, or `XDG_CONFIG_HOME` on Linux), run `mcp-warden preset confirm` for your `auto` presets there; wrapped servers ask once on their next launch.
+3. `approval_window_seconds` may be at most 86400 (24 hours).
+4. If an OAuth2 preset's provider rotates refresh tokens, store a current one once more with `mcp-warden secret add <entry>` (replacing it asks); `mcp-warden doctor` lists the entries that need it. Providers that do not rotate them, such as Google, need nothing.
 
-Every change, with the behaviour changes marked: [CHANGELOG.md](CHANGELOG.md). The audit: [`docs/security/security-audit-2026-11-09.md`](docs/security/security-audit-2026-11-09.md).
+Every change, with the behaviour changes marked: [CHANGELOG.md](CHANGELOG.md). The audit: [`docs/security/security-audit-2026-12-06.md`](docs/security/security-audit-2026-12-06.md).
 
 ## How it compares
 
@@ -224,10 +226,10 @@ Compared with Keyward 0.1.1, Wundervault MCP server 2.1.0 and Janee 0.16.0, from
 - Secrets in the OS keychain only — never on disk in plaintext, never in logs.
 - A credential the upstream echoes back in a `proxy_http` response (an echo endpoint, an error that quotes the token) is replaced with `[redacted by mcp-warden]` before the agent sees it. The rest of the response is untrusted upstream data and is passed through as is.
 - Allow-list validation runs **before** credential injection.
-- Default approval policy is `prompt`; `auto` requires `--confirm-auto` at preset creation and a human confirmation in the approval prompt, bound to the preset's exact form — an edited `auto` preset asks again until `mcp-warden preset confirm`.
+- Default approval policy is `prompt`; `auto` requires `--confirm-auto` at preset creation and a human confirmation in the approval prompt, bound to the preset's exact form and to its config dir — an edited `auto` preset, or a copy of it in another config dir, asks again until `mcp-warden preset confirm` there. Moving a config dir means confirming again.
 - The MCP server loads and validates `config.toml` once at startup and never re-reads it: restart the server after editing presets.
 - Audit log is append-only — the trait surface itself contains no `delete` / `clear` method.
-- `mcp-warden lock` stops every running server at its next call; a server that has seen the lock stays locked until it restarts, and `unlock` needs a human to approve it.
+- `mcp-warden lock` stops every running server at its next call; a server that has seen the lock stays locked until it restarts, and `unlock` needs a human to approve it. The lock is also written to your account's own config dir, found from the OS account rather than `HOME` / `XDG_CONFIG_HOME`, and every server honours it — so a server an agent starts on a config dir of its own (`MCP_WARDEN_CONFIG_DIR`) is stopped too.
 - Presets can cap and trim what `proxy_http` hands the agent (`max_response_bytes`, `response_fields`); a credential the upstream echoes back is always scrubbed.
 - `ssh_exec` refuses shell syntax whatever the preset's patterns allow, because sshd runs every command through the remote login shell. For a second allow-list on the server — a dedicated account, `command=` / `ForceCommand` and a gate script — see [`docs/ssh-hardening.md`](docs/ssh-hardening.md).
 - Wrapped servers (`mcp-warden run`) only get keys stored for them (`server/<name>/<VAR>`), never a preset's secret. Their command is fixed in the config and found in the entry's own `path`, not the caller's `PATH`; they start with a cleared environment, and the program is part of what you confirm. The key is still visible to the process it is handed to.

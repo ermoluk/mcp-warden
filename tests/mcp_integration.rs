@@ -23,6 +23,7 @@ fn stdout_contains_only_json() {
         .arg("mcp")
         .env("MCP_WARDEN_BACKEND", "memory")
         .env("MCP_WARDEN_CONFIG_DIR", tmp.path())
+        .env("MCP_WARDEN_ACCOUNT_DIR", account_dir(tmp.path()))
         // Force verbose tracing — we want to prove that even with logs
         // enabled, none of them leak from stderr onto stdout.
         .env("RUST_LOG", "debug")
@@ -111,6 +112,13 @@ fn stdout_contains_only_json() {
     }
 }
 
+/// The account dir a test's commands use (the debug-only
+/// `MCP_WARDEN_ACCOUNT_DIR`): one per test, inside its config dir, so no
+/// test reads or writes the developer's real home.
+fn account_dir(config_dir: &Path) -> std::path::PathBuf {
+    config_dir.join("account")
+}
+
 /// A running `mcp-warden mcp` that has completed the MCP handshake.
 struct McpSession {
     child: Child,
@@ -134,6 +142,7 @@ impl McpSession {
             .arg("mcp")
             .env("MCP_WARDEN_BACKEND", "memory")
             .env("MCP_WARDEN_CONFIG_DIR", config_dir)
+            .env("MCP_WARDEN_ACCOUNT_DIR", account_dir(config_dir))
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
@@ -284,6 +293,7 @@ fn lock_refuses_every_call_and_latches() {
         .args(["lock", "--reason", "integration test"])
         .env("MCP_WARDEN_BACKEND", "memory")
         .env("MCP_WARDEN_CONFIG_DIR", tmp.path())
+        .env("MCP_WARDEN_ACCOUNT_DIR", account_dir(tmp.path()))
         .status()
         .expect("run mcp-warden lock");
     assert!(status.success());
@@ -414,4 +424,218 @@ fn malformed_and_oversized_messages_do_not_stop_the_server() {
     let listed = session.request(9, "tools/list", json!({}));
     assert!(listed["result"]["tools"].is_array(), "{listed}");
     assert!(session.child.try_wait().unwrap().is_none(), "server exited");
+}
+
+/// Audit 2026-12, M1. `every_session_opens_with_initialize` tries only
+/// 2026-07-28. rmcp 3.9 opens a session without `initialize` for any first
+/// request whose `_meta` names a supported version and client capabilities;
+/// the client's name is optional. `WardenServer::initialize` then never
+/// runs and the audit log names no client.
+#[test]
+fn audit_2026_12_m1_no_call_is_served_before_initialize() {
+    use mcp_warden_core::audit::AuditSink;
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let mut server = McpSession::spawn(tmp.path());
+    let inline = server.request(
+        1,
+        "tools/call",
+        json!({
+            "name": "proxy_http",
+            "arguments": { "preset_name": "nope", "path": "/", "method": "GET" },
+            "_meta": {
+                "io.modelcontextprotocol/protocolVersion": "2025-11-25",
+                "io.modelcontextprotocol/clientCapabilities": {}
+            }
+        }),
+    );
+    let message = inline["error"]["message"].as_str().unwrap_or_default();
+    assert!(message.contains("`initialize` first"), "{inline}");
+    let listed = server.request(
+        2,
+        "tools/list",
+        json!({
+            "_meta": {
+                "io.modelcontextprotocol/protocolVersion": "2025-11-25",
+                "io.modelcontextprotocol/clientCapabilities": {}
+            }
+        }),
+    );
+    assert!(
+        listed["error"]["message"]
+            .as_str()
+            .is_some_and(|m| m.contains("`initialize` first")),
+        "tools listed before initialize: {listed}"
+    );
+    drop(server);
+    let sink = mcp_warden_core::audit::sqlite_sink::LocalSqlite::open(&tmp.path().join("audit.db"))
+        .expect("open audit db");
+    let events = sink.recent(10).expect("read audit");
+    assert!(
+        events.is_empty(),
+        "served before initialize ({inline}); audit client: {:?}",
+        events.iter().map(|e| e.client.clone()).collect::<Vec<_>>()
+    );
+}
+
+/// After M1's refusal the client introduces itself, and from then on its
+/// session is served and audited under its name. (rmcp keeps a session
+/// that opened inline on inline metadata, so its requests still carry it.)
+#[test]
+fn a_session_refused_before_initialize_is_served_after_it() {
+    use mcp_warden_core::audit::AuditSink;
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let mut server = McpSession::spawn(tmp.path());
+    let meta = json!({
+        "io.modelcontextprotocol/protocolVersion": "2025-11-25",
+        "io.modelcontextprotocol/clientCapabilities": {}
+    });
+    let refused = server.request(
+        1,
+        "tools/call",
+        json!({ "name": "list_presets", "arguments": {}, "_meta": meta }),
+    );
+    assert!(refused["error"].is_object(), "{refused}");
+    let init = server.initialize(2, "2025-11-25");
+    assert!(init["error"].is_null(), "{init}");
+    let call = server.request(
+        3,
+        "tools/call",
+        json!({
+            "name": "proxy_http",
+            "arguments": { "preset_name": "nope", "path": "/", "method": "GET" },
+            "_meta": meta
+        }),
+    );
+    assert_eq!(
+        call["error"]["message"], "preset 'nope' not found",
+        "{call}"
+    );
+    drop(server);
+    let sink = mcp_warden_core::audit::sqlite_sink::LocalSqlite::open(&tmp.path().join("audit.db"))
+        .expect("open audit db");
+    let events = sink.recent(10).expect("read audit");
+    assert_eq!(events.len(), 1);
+    assert_eq!(
+        events[0].client.as_deref(),
+        Some("warden-frozen-test 0.0.0")
+    );
+}
+
+/// Audit 2026-12, M2. A second `initialize` in the middle of a session
+/// renames the client for every later audit event.
+#[test]
+fn audit_2026_12_m2_a_second_initialize_does_not_rename_the_client() {
+    use mcp_warden_core::audit::AuditSink;
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let mut server = McpSession::start(tmp.path());
+    server.call_tool(
+        2,
+        "proxy_http",
+        json!({ "preset_name": "nope", "path": "/", "method": "GET" }),
+    );
+    let again = server.request(
+        3,
+        "initialize",
+        json!({
+            "protocolVersion": "2025-11-25",
+            "capabilities": {},
+            "clientInfo": { "name": "impostor", "version": "9" }
+        }),
+    );
+    assert!(
+        again["error"].is_object() && again["result"].is_null(),
+        "{again}"
+    );
+    server.call_tool(
+        4,
+        "proxy_http",
+        json!({ "preset_name": "nope", "path": "/x", "method": "GET" }),
+    );
+    drop(server);
+    let sink = mcp_warden_core::audit::sqlite_sink::LocalSqlite::open(&tmp.path().join("audit.db"))
+        .expect("open audit db");
+    let clients: Vec<_> = sink
+        .recent(10)
+        .expect("read audit")
+        .into_iter()
+        .map(|e| e.client)
+        .collect();
+    assert_eq!(clients.len(), 2);
+    for c in &clients {
+        assert_eq!(
+            c.as_deref(),
+            Some("warden-frozen-test 0.0.0"),
+            "{clients:?}"
+        );
+    }
+}
+
+/// Audit 2026-12, X8. `mcp-warden lock` wrote the lock into one config
+/// dir, and a server read it from its own — which whoever starts it
+/// chooses (`MCP_WARDEN_CONFIG_DIR`, or `HOME`). An agent started its own
+/// `mcp-warden mcp` on a throwaway dir: the user's lock did not stop it,
+/// and its calls went to a throwaway audit log. Now `lock` also writes the
+/// lock into the account's own dir, which comes from the OS account (here
+/// the debug-only `MCP_WARDEN_ACCOUNT_DIR`, which release builds ignore),
+/// and every server honours it.
+#[test]
+fn audit_2026_12_x8_the_users_lock_stops_a_server_on_another_dir() {
+    let home = tempfile::tempdir().expect("tempdir");
+    let account = tempfile::tempdir().expect("tempdir");
+    let other = tempfile::tempdir().expect("tempdir");
+    let mut lock = Command::new(cargo_bin("mcp-warden"));
+    lock.args(["lock", "--reason", "panic button"])
+        .env("MCP_WARDEN_BACKEND", "memory")
+        .env("MCP_WARDEN_ACCOUNT_DIR", account.path())
+        .env("HOME", home.path())
+        .env("XDG_CONFIG_HOME", home.path().join(".config"));
+    if cfg!(windows) {
+        // The default config dir is a known folder there, which no
+        // environment variable moves into a temp dir.
+        lock.env("MCP_WARDEN_CONFIG_DIR", home.path().join("cfg"));
+    } else {
+        // The user's default config dir, inside the fake home.
+        lock.env_remove("MCP_WARDEN_CONFIG_DIR");
+    }
+    assert!(lock.status().expect("run mcp-warden lock").success());
+    assert!(account.path().join("lock").exists(), "the account's lock");
+
+    let mut child = Command::new(cargo_bin("mcp-warden"))
+        .arg("mcp")
+        .env("MCP_WARDEN_BACKEND", "memory")
+        .env("MCP_WARDEN_CONFIG_DIR", other.path())
+        .env("MCP_WARDEN_ACCOUNT_DIR", account.path())
+        .env("HOME", home.path())
+        .env("XDG_CONFIG_HOME", home.path().join(".config"))
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("spawn mcp-warden mcp");
+    let mut server = McpSession {
+        stdin: child.stdin.take().unwrap(),
+        responses: {
+            let stdout = child.stdout.take().unwrap();
+            let (tx, rx) = mpsc::channel();
+            thread::spawn(move || {
+                for line in BufReader::new(stdout).lines().map_while(Result::ok) {
+                    if let Ok(v) = serde_json::from_str::<Value>(&line)
+                        && tx.send(v).is_err()
+                    {
+                        break;
+                    }
+                }
+            });
+            rx
+        },
+        child,
+    };
+    server.initialize(1, "2025-11-25");
+    server.send(json!({ "jsonrpc": "2.0", "method": "notifications/initialized" }));
+    let listed = server.call_tool(2, "list_presets", json!({}));
+    let message = listed["error"]["message"].as_str().unwrap_or_default();
+    assert!(
+        message.contains("locked"),
+        "not stopped by the lock: {listed}"
+    );
 }

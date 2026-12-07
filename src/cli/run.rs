@@ -24,10 +24,12 @@ use std::path::{Path, PathBuf};
 pub async fn run(
     name: &str,
     config_dir: &Path,
+    account_dir: Option<&Path>,
     store: std::sync::Arc<dyn KeychainStore>,
     audit: &dyn AuditSink,
 ) -> Result<()> {
-    if lock::is_present(&config_dir.join(lock::LOCK_FILE)) {
+    // The account's lock too: the caller chose this config dir (X8).
+    if lock::any_present(&lock::paths(config_dir, account_dir)) {
         return Err(WardenError::Locked);
     }
     crate::fsutil::ensure_private_dir(config_dir).map_err(WardenError::Io)?;
@@ -57,11 +59,18 @@ pub async fn run(
     let program = program(server)?;
     let home = crate::osenv::account_home()
         .ok_or_else(|| WardenError::Executor("cannot find the account's home directory".into()))?;
-    // The keys go only to the program a human confirmed: an edit to this
-    // entry (another command, more variables, another `path`) or another
-    // file behind the same command asks again first.
-    let exec = crate::cli::confirm::executor(config_dir, &cfg, store.clone())?;
-    crate::cli::confirm::ensure_server_confirmed(&exec, server, &program)
+    // The keys go only to the program a human confirmed in this config
+    // dir: an edit to this entry (another command, more variables, another
+    // `path`), another file behind the same command, or the same entry in
+    // another config dir asks again first.
+    let scope = mcp_warden_core::stamp::Scope::of(config_dir, account_dir).map_err(|e| {
+        WardenError::Validation(format!(
+            "cannot resolve the config dir {}: {e}",
+            config_dir.display()
+        ))
+    })?;
+    let exec = crate::cli::confirm::executor(config_dir, account_dir, &cfg, store.clone())?;
+    crate::cli::confirm::ensure_server_confirmed(&exec, server, &program, &scope)
         .await
         .map_err(|e| {
             WardenError::Validation(format!(
@@ -536,6 +545,7 @@ mod tests {
             kc.as_ref(),
             &stamp::server_stamp_name(&s.name),
             &stamp::server_fingerprint(&s, &confirmed),
+            &stamp::Scope::of(&cfg_dir, None).unwrap(),
         )
         .unwrap();
         let audit =
@@ -546,7 +556,7 @@ mod tests {
             .build()
             .unwrap();
         // Returns only if `run` refused or the exec failed.
-        let result = rt.block_on(run(&s.name, &cfg_dir, kc, &audit));
+        let result = rt.block_on(run(&s.name, &cfg_dir, None, kc, &audit));
         std::fs::write(dir.join("refused"), format!("{result:?}")).unwrap();
     }
 

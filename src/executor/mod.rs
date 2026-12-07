@@ -53,12 +53,145 @@ impl Clock for SystemClock {
     }
 }
 
+/// Recorded for a call that ended — cancelled by the client, or the server
+/// stopping — while it was still being decided: nothing ran.
+pub const NOT_DECIDED: &str = "not run: the call ended before it was decided (cancelled by the client, or the server stopped)";
+
+/// Recorded for an authorised call that ended without an outcome: cancelled
+/// by the client, the server stopping, or a crash. What it did is unknown.
+pub const NOT_FINISHED: &str = "did not finish: the call ended before its outcome was known \
+                                (cancelled by the client, the server stopped, or it crashed); \
+                                the action may have started";
+
+/// How the error starts that `authorise` returns when the transport could
+/// not show the prompt at all.
+const PROMPT_NOT_SHOWN: &str = "approval prompt could not be shown";
+
+/// Whether `err` is `authorise`'s answer to a prompt the transport could
+/// not show (the transport returned an error) — not a denial, a timeout, or
+/// a call refused before anyone was asked. Only `prompt_failed` builds it.
+pub fn prompt_not_shown(err: &WardenError) -> bool {
+    matches!(err, WardenError::Executor(m) if m.starts_with(PROMPT_NOT_SHOWN))
+}
+
+/// The audit event of one call, from `record_pending` in
+/// [`ActionExecutor::authorise`] to its outcome. Every event `authorise`
+/// opens gets exactly one outcome, on every path: `authorise` records the
+/// refusals and denials itself; a call it lets through returns this, and
+/// the executor records how the action ended with [`Authorised::finish`]
+/// (or [`Authorised::ok`] / [`Authorised::fail`]). Dropped without an
+/// outcome — an early return, a call the client cancelled while it waited
+/// for approval or ran — it records [`NOT_DECIDED`] or [`NOT_FINISHED`], so
+/// the log never leaves `approved` without saying how the call ended
+/// (audit 2026-12, L1).
+///
+/// An error's text goes into the log as the agent gets it, so it must
+/// already be free of secrets (invariants 1–2): credentials are read only
+/// after authorisation, and the executors scrub every form of one from
+/// their errors before returning them.
+#[must_use = "an authorised call records its outcome through this guard"]
+pub struct Authorised {
+    audit: Arc<dyn AuditSink>,
+    event_id: i64,
+    state: CallState,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CallState {
+    /// `authorise` is still deciding.
+    Deciding,
+    /// Let through: the action may run.
+    Running,
+    /// The outcome is recorded (or recording it was tried once).
+    Recorded,
+}
+
+impl Authorised {
+    fn new(audit: Arc<dyn AuditSink>, event_id: i64) -> Self {
+        Self {
+            audit,
+            event_id,
+            state: CallState::Deciding,
+        }
+    }
+
+    /// The call's audit event.
+    pub fn event_id(&self) -> i64 {
+        self.event_id
+    }
+
+    /// Record that the action ran and ended with `status` (an HTTP status,
+    /// an exit code, 200). A failed audit write is returned: the result of
+    /// an action the log does not hold is not handed back as if it did.
+    pub fn ok(mut self, status: u16) -> Result<()> {
+        self.state = CallState::Recorded;
+        self.audit
+            .record_outcome(self.event_id, AuditOutcome::Ok { status })
+    }
+
+    /// Record that the call failed with `err` (its display, which the agent
+    /// gets too). Best effort: the call has failed either way, so a failed
+    /// audit write goes to stderr instead of replacing `err`.
+    pub fn fail(mut self, err: &WardenError) {
+        self.record_err(err.to_string());
+    }
+
+    /// Record how `result` ended — `status` of a success, the error
+    /// otherwise — and hand it back.
+    pub fn finish<T>(self, result: Result<T>, status: impl FnOnce(&T) -> u16) -> Result<T> {
+        match result {
+            Ok(value) => {
+                let status = status(&value);
+                self.ok(status)?;
+                Ok(value)
+            }
+            Err(err) => {
+                self.fail(&err);
+                Err(err)
+            }
+        }
+    }
+
+    fn record_err(&mut self, message: String) {
+        self.state = CallState::Recorded;
+        if let Err(e) = self
+            .audit
+            .record_outcome(self.event_id, AuditOutcome::Err { message })
+        {
+            tracing::warn!(
+                "could not record the outcome of audit event {}: {e}",
+                self.event_id
+            );
+        }
+    }
+}
+
+impl std::fmt::Debug for Authorised {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Authorised")
+            .field("event_id", &self.event_id)
+            .field("state", &self.state)
+            .finish_non_exhaustive()
+    }
+}
+
+impl Drop for Authorised {
+    fn drop(&mut self) {
+        let message = match self.state {
+            CallState::Recorded => return,
+            CallState::Deciding => NOT_DECIDED,
+            CallState::Running => NOT_FINISHED,
+        };
+        self.record_err(message.into());
+    }
+}
+
 /// Composition root for executing actions through a preset.
 ///
 /// Holds references (Arc) to all the pluggable abstractions. The executor
 /// decides whether the call may proceed (auto / prompt / deny + force-prompt
 /// override for `get_secret_for_env`), records the decision in audit, and
-/// returns either an authorised event-id or a structured error.
+/// returns either the authorised call ([`Authorised`]) or a structured error.
 ///
 /// `approval_windows` is an in-process cache of active time-boxed approvals.
 /// Each entry maps `(preset_name, action)` to its expiry instant and the id
@@ -80,6 +213,9 @@ pub struct ActionExecutor {
     /// The config dir, for lock files shared with other mcp-warden
     /// processes (`<dir>/locks/`). `None` in tests: locks are per process.
     pub state_dir: Option<std::path::PathBuf>,
+    /// The account's own config dir (`cli::account_dir_for_env`), for lock
+    /// files shared with mcp-warden processes on every config dir.
+    pub account_dir: Option<std::path::PathBuf>,
 }
 
 impl ActionExecutor {
@@ -115,13 +251,14 @@ impl ActionExecutor {
             prompting: tokio::sync::Mutex::new(()),
             lock: lock::LockState::none(),
             state_dir: None,
+            account_dir: None,
         }
     }
 }
 
 impl ActionExecutor {
     /// Decide whether the call may proceed; record the decision in audit.
-    /// Returns the audit event id on success.
+    /// Returns the [`Authorised`] guard of the audit event on success.
     ///
     /// `force_prompt = true` is used by `get_secret_for_env` to override the
     /// preset's policy — that tool always prompts (spec §6) and is never
@@ -133,14 +270,54 @@ impl ActionExecutor {
     /// authorised without re-prompting and recorded as `AuditDecision::Windowed`.
     /// If the user chooses `ApprovedForWindow` in the prompt, a new entry is
     /// inserted with `now + preset.approval_window_seconds`.
+    ///
+    /// A call that would prompt is refused, and audited as `refused`,
+    /// without asking anyone if its summary is too long for the prompt to
+    /// show in full (`max_summary_chars`).
+    ///
+    /// Every event it opens gets one outcome: a call refused, denied, timed
+    /// out or not asked is recorded here; a call let through returns the
+    /// [`Authorised`] guard that records how it ends, and a call dropped
+    /// while it is still being decided (the client cancelled it) records
+    /// [`NOT_DECIDED`].
     pub async fn authorise(
         &self,
         preset: &Preset,
         action: &str,
         summary: &str,
         force_prompt: bool,
-    ) -> Result<i64> {
+    ) -> Result<Authorised> {
         let event_id = self.audit.record_pending(&preset.name, action, summary)?;
+        let mut call = Authorised::new(self.audit.clone(), event_id);
+        match self
+            .decide(&mut call, preset, action, summary, force_prompt)
+            .await
+        {
+            Ok(()) => {
+                call.state = CallState::Running;
+                Ok(call)
+            }
+            Err(err) => {
+                if call.state != CallState::Recorded {
+                    call.record_err(err.to_string());
+                }
+                Err(err)
+            }
+        }
+    }
+
+    /// `authorise`'s decision for the event `call` opened: `Ok` lets the
+    /// call through, with its decision recorded; an error has recorded the
+    /// decision and, where it says more than the error, the outcome.
+    async fn decide(
+        &self,
+        call: &mut Authorised,
+        preset: &Preset,
+        action: &str,
+        summary: &str,
+        force_prompt: bool,
+    ) -> Result<()> {
+        let event_id = call.event_id;
 
         // Active window short-circuit (only for non-forced prompt-policy calls).
         if !force_prompt
@@ -148,7 +325,7 @@ impl ActionExecutor {
             && let Some(approval_event) = self.active_window(&preset.name, action).await
         {
             self.audit.record_windowed(event_id, approval_event)?;
-            return Ok(event_id);
+            return Ok(());
         }
 
         // One prompt at a time: a second dialog must not appear under the
@@ -165,7 +342,18 @@ impl ActionExecutor {
             && let Some(approval_event) = self.active_window(&preset.name, action).await
         {
             self.audit.record_windowed(event_id, approval_event)?;
-            return Ok(event_id);
+            return Ok(());
+        }
+
+        // The human must see all of what they approve: a call the prompt
+        // would cut short is refused before anyone is asked (audit 2026-12,
+        // C1). Calls that ask nobody — `auto`, `deny`, an open window — show
+        // nothing, so the limit does not apply to them.
+        if asks && let Err(err) = self.check_shown_in_full(summary) {
+            self.audit
+                .record_decision(event_id, AuditDecision::Refused)?;
+            call.record_err(err.to_string());
+            return Err(err);
         }
 
         let answer = if force_prompt {
@@ -183,7 +371,7 @@ impl ActionExecutor {
         };
         let (decision, window_ends) = match answer {
             Ok(a) => a,
-            Err(e) => return Err(self.prompt_failed(event_id, e)?),
+            Err(e) => return Err(self.prompt_failed(call, e)?),
         };
 
         // A prompt can stay open for minutes. If the kill switch was thrown
@@ -206,12 +394,7 @@ impl ActionExecutor {
                     AuditDecision::Auto
                 };
                 self.audit.record_decision(event_id, label)?;
-                self.audit.record_outcome(
-                    event_id,
-                    AuditOutcome::Err {
-                        message: format!("not run: {err}"),
-                    },
-                )?;
+                call.record_err(format!("not run: {err}"));
                 return Err(err);
             }
         }
@@ -245,31 +428,22 @@ impl ActionExecutor {
         self.audit.record_decision(event_id, audit_label)?;
 
         match decision {
-            ApprovalDecision::Approved | ApprovalDecision::ApprovedForWindow => Ok(event_id),
+            ApprovalDecision::Approved | ApprovalDecision::ApprovedForWindow => Ok(()),
             ApprovalDecision::Denied => {
-                self.audit.record_outcome(
-                    event_id,
-                    AuditOutcome::Err {
-                        message: "denied".into(),
-                    },
-                )?;
+                call.record_err("denied".into());
                 Err(WardenError::ApprovalDenied)
             }
             ApprovalDecision::Timeout => {
-                self.audit.record_outcome(
-                    event_id,
-                    AuditOutcome::Err {
-                        message: "approval timeout".into(),
-                    },
-                )?;
+                call.record_err("approval timeout".into());
                 Err(WardenError::ApprovalTimeout)
             }
         }
     }
 
-    /// Watch this lock file (`<config dir>/lock`) for the kill switch.
-    pub fn with_lock(mut self, path: std::path::PathBuf) -> Self {
-        self.lock = lock::LockState::at(path);
+    /// Watch these lock files for the kill switch (`lock::paths`: the
+    /// config dir's and the account's); any one of them locks.
+    pub fn with_lock(mut self, paths: Vec<std::path::PathBuf>) -> Self {
+        self.lock = lock::LockState::at(paths);
         self
     }
 
@@ -279,7 +453,22 @@ impl ActionExecutor {
         self
     }
 
-    /// Look at the lock file every `every`, so the server latches a lock
+    /// Also keep the lock files every process of this account must share,
+    /// whatever its config dir, under `dir` (`cli::account_dir_for_env`).
+    pub fn with_account_dir(mut self, dir: Option<std::path::PathBuf>) -> Self {
+        self.account_dir = dir;
+        self
+    }
+
+    /// Where spending an OAuth2 refresh token takes its lock files.
+    pub fn oauth2_locks(&self) -> oauth2::LockDirs<'_> {
+        oauth2::LockDirs {
+            account: self.account_dir.as_deref(),
+            config: self.state_dir.as_deref(),
+        }
+    }
+
+    /// Look at the lock files every `every`, so the server latches a lock
     /// even if the file is gone again before the next call (an agent that
     /// deletes it right after `mcp-warden lock`). The task ends when the
     /// executor does.
@@ -377,22 +566,44 @@ impl ActionExecutor {
         Err(err)
     }
 
+    /// The most characters of a summary that any prompt this executor may
+    /// show displays: the primary transport's budget, or the fallback's if
+    /// it is smaller, since either may end up asking.
+    pub fn max_summary_chars(&self) -> usize {
+        let primary = self.approval.max_summary_chars();
+        self.approval_fallback.as_ref().map_or(primary, |fallback| {
+            primary.min(fallback.max_summary_chars())
+        })
+    }
+
+    /// An error unless every prompt this executor may show displays all of
+    /// `summary`. The error gives lengths only, never the summary, so it
+    /// cannot carry what the call holds (invariant 2).
+    fn check_shown_in_full(&self, summary: &str) -> Result<()> {
+        use mcp_warden_core::approval::{shown_in_full, shown_len};
+        let max = self.max_summary_chars();
+        if shown_in_full(summary, max) {
+            return Ok(());
+        }
+        Err(WardenError::Validation(format!(
+            "this call is too long to show in full in the approval prompt: it needs {} \
+             characters and the prompt shows at most {max}. Nobody was asked and nothing ran; \
+             split it into shorter calls",
+            shown_len(summary)
+        )))
+    }
+
     /// Record a prompt the transport could not show and build the error the
     /// agent gets. Nobody approved, so the call is refused: errors fail closed
     /// and never become approvals. The transport error holds no secret —
     /// credentials are only read after authorisation (invariant 1).
-    fn prompt_failed(&self, event_id: i64, err: WardenError) -> Result<WardenError> {
+    fn prompt_failed(&self, call: &mut Authorised, err: WardenError) -> Result<WardenError> {
         let message = clip(&err.to_string(), MAX_REFUSED_TEXT);
         self.audit
-            .record_decision(event_id, AuditDecision::Failed)?;
-        self.audit.record_outcome(
-            event_id,
-            AuditOutcome::Err {
-                message: message.clone(),
-            },
-        )?;
+            .record_decision(call.event_id, AuditDecision::Failed)?;
+        call.record_err(message.clone());
         Ok(WardenError::Executor(format!(
-            "approval prompt could not be shown ({message}); the action did not run"
+            "{PROMPT_NOT_SHOWN} ({message}); the action did not run"
         )))
     }
 
@@ -468,8 +679,14 @@ impl ActionExecutor {
         summary: &str,
         offer_window: bool,
     ) -> Result<(ApprovalDecision, Option<Instant>)> {
+        // Config validation refuses a window over the maximum; a preset
+        // that skipped it is offered the maximum, so the button's length
+        // and its end time agree.
         let window_seconds = if offer_window {
-            preset.approval_window_seconds.filter(|n| *n > 0)
+            preset
+                .approval_window_seconds
+                .filter(|n| *n > 0)
+                .map(|n| n.min(mcp_warden_core::config::MAX_APPROVAL_WINDOW_SECONDS))
         } else {
             None
         };
@@ -694,7 +911,7 @@ mod tests {
             .unwrap();
         });
         let (exec, _audit_dir) = exec_with(approval, None);
-        let exec = exec.with_lock(lock_path);
+        let exec = exec.with_lock(vec![lock_path]);
         let err = exec
             .authorise(
                 &preset_with_window(Some(600)),
@@ -750,7 +967,7 @@ mod tests {
             })
         });
         for call in calls.collect::<Vec<_>>() {
-            call.await.unwrap().unwrap();
+            let _ = call.await.unwrap().unwrap();
         }
         assert_eq!(approval.most_open.load(Ordering::SeqCst), 1);
         let decisions: Vec<_> = exec
@@ -777,7 +994,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let lock_path = dir.path().join(lock::LOCK_FILE);
         let (exec, _audit_dir) = exec_with(never_called(), None);
-        let exec = Arc::new(exec.with_lock(lock_path.clone()));
+        let exec = Arc::new(exec.with_lock(vec![lock_path.clone()]));
         let _watcher = exec.clone().watch_lock(Duration::from_millis(10));
         lock::write(
             &lock_path,
@@ -789,6 +1006,36 @@ mod tests {
         .unwrap();
         tokio::time::sleep(Duration::from_millis(100)).await;
         std::fs::remove_file(&lock_path).unwrap();
+        let err = exec
+            .check_lock("p", "proxy_http", "GET /x")
+            .await
+            .unwrap_err();
+        assert!(matches!(err, WardenError::Locked));
+    }
+
+    /// Audit 2026-12, X8: a server on its own config dir is stopped by the
+    /// lock in the account's dir, which the agent cannot choose, and
+    /// latches it like its own.
+    #[tokio::test]
+    async fn the_accounts_lock_stops_a_server_on_another_config_dir() {
+        let config = tempfile::tempdir().unwrap();
+        let account = tempfile::tempdir().unwrap();
+        let paths = lock::paths(config.path(), Some(account.path()));
+        let (exec, _audit_dir) = exec_with(never_called(), None);
+        let exec = Arc::new(exec.with_lock(paths));
+        let _watcher = exec.clone().watch_lock(Duration::from_millis(10));
+        exec.check_lock("p", "proxy_http", "GET /x").await.unwrap();
+        let account_lock = account.path().join(lock::LOCK_FILE);
+        lock::write(
+            &account_lock,
+            &lock::LockInfo {
+                since: chrono::Utc::now(),
+                reason: None,
+            },
+        )
+        .unwrap();
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        std::fs::remove_file(&account_lock).unwrap();
         let err = exec
             .check_lock("p", "proxy_http", "GET /x")
             .await
@@ -812,7 +1059,7 @@ mod tests {
             )
             .await
             .unwrap();
-        assert!(id > 0);
+        assert!(id.event_id() > 0);
         assert_eq!(counter.calls.load(Ordering::SeqCst), 0);
     }
 
@@ -832,7 +1079,7 @@ mod tests {
             )
             .await
             .unwrap();
-        assert!(id > 0);
+        assert!(id.event_id() > 0);
         assert_eq!(counter.calls.load(Ordering::SeqCst), 1);
     }
 
@@ -867,14 +1114,15 @@ mod tests {
             calls: AtomicUsize::new(0),
         });
         let (exec, _dir) = exec_with(primary.clone(), Some(fallback.clone()));
-        exec.authorise(
-            &preset(ApprovalPolicy::Prompt),
-            "proxy_http",
-            "GET /users",
-            false,
-        )
-        .await
-        .unwrap();
+        let _ = exec
+            .authorise(
+                &preset(ApprovalPolicy::Prompt),
+                "proxy_http",
+                "GET /users",
+                false,
+            )
+            .await
+            .unwrap();
         assert_eq!(primary.calls.load(Ordering::SeqCst), 1);
         assert_eq!(fallback.calls.load(Ordering::SeqCst), 1);
     }
@@ -886,19 +1134,148 @@ mod tests {
             calls: AtomicUsize::new(0),
         });
         let (exec, _dir) = exec_with(counter.clone(), None);
-        exec.authorise(
-            &preset(ApprovalPolicy::Auto),
-            "get_secret_for_env",
-            "reveal foo",
-            true,
-        )
-        .await
-        .unwrap();
+        let _ = exec
+            .authorise(
+                &preset(ApprovalPolicy::Auto),
+                "get_secret_for_env",
+                "reveal foo",
+                true,
+            )
+            .await
+            .unwrap();
         assert_eq!(
             counter.calls.load(Ordering::SeqCst),
             1,
             "force_prompt must call approval even for Auto presets"
         );
+    }
+
+    // -------- what the prompt shows (audit 2026-12, C1) --------
+
+    /// A transport that shows at most `max` characters of a summary.
+    fn showing(decision: ApprovalDecision, max: usize) -> Arc<crate::testutil::CountingApproval> {
+        crate::testutil::CountingApproval::with_budget(decision, max)
+    }
+
+    #[tokio::test]
+    async fn a_summary_the_prompt_would_cut_is_refused_unasked() {
+        let approval = showing(ApprovalDecision::Approved, 40);
+        let (exec, _dir) = exec_with(approval.clone(), None);
+        let p = preset(ApprovalPolicy::Prompt);
+        let at = format!("GET /{}", "a".repeat(35));
+        assert_eq!(at.chars().count(), 40);
+        let _ = exec.authorise(&p, "proxy_http", &at, false).await.unwrap();
+        assert_eq!(approval.calls(), 1, "a summary at the limit is asked");
+
+        let over = format!("{at}b");
+        let err = exec
+            .authorise(&p, "proxy_http", &over, false)
+            .await
+            .unwrap_err();
+        assert!(matches!(err, WardenError::Validation(_)), "{err:?}");
+        let msg = err.to_string();
+        assert!(
+            msg.contains("too long to show in full in the approval prompt")
+                && msg.contains("needs 41 characters")
+                && msg.contains("shows at most 40")
+                && msg.contains("nothing ran"),
+            "{msg}"
+        );
+        assert!(!msg.contains("aaaa"), "the error echoes the call: {msg}");
+        assert_eq!(approval.calls(), 1, "nobody is asked");
+        let e = &exec.audit.recent(1).unwrap()[0];
+        assert_eq!(e.summary, over);
+        assert_eq!(e.decision, Some(AuditDecision::Refused));
+        assert_eq!(e.outcome, Some(AuditOutcome::Err { message: msg }));
+    }
+
+    /// An invisible character is shown as an escape of eight characters or
+    /// more, so a summary within the limit can need more room than it has.
+    #[tokio::test]
+    async fn a_summary_that_grows_past_the_limit_when_shown_is_refused() {
+        let approval = showing(ApprovalDecision::Approved, 40);
+        let (exec, _dir) = exec_with(approval.clone(), None);
+        let p = preset(ApprovalPolicy::Prompt);
+        let fits = format!("{}\u{202E}", "a".repeat(32));
+        let _ = exec
+            .authorise(&p, "proxy_http", &fits, false)
+            .await
+            .unwrap();
+        let grows = format!("{}\u{202E}", "a".repeat(33));
+        assert_eq!(grows.chars().count(), 34);
+        let err = exec
+            .authorise(&p, "proxy_http", &grows, false)
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("needs 41 characters"), "{err}");
+        assert_eq!(approval.calls(), 1);
+    }
+
+    /// The fallback asks when the primary times out, so a summary must fit
+    /// both.
+    #[tokio::test]
+    async fn the_limit_is_the_smaller_of_primary_and_fallback() {
+        let wide = showing(ApprovalDecision::Timeout, 480);
+        let narrow = showing(ApprovalDecision::Approved, 240);
+        let (exec, _d1) = exec_with(wide.clone(), Some(narrow.clone()));
+        assert_eq!(exec.max_summary_chars(), 240);
+        let (other_way, _d2) = exec_with(narrow.clone(), Some(wide.clone()));
+        assert_eq!(other_way.max_summary_chars(), 240);
+        let (alone, _d3) = exec_with(wide.clone(), None);
+        assert_eq!(alone.max_summary_chars(), 480);
+
+        let err = exec
+            .authorise(
+                &preset(ApprovalPolicy::Prompt),
+                "ssh_exec",
+                &"x".repeat(300),
+                false,
+            )
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("shows at most 240"), "{err}");
+        assert_eq!((wide.calls(), narrow.calls()), (0, 0));
+    }
+
+    /// Only a call that would be asked is held to the limit: `auto`, `deny`
+    /// and a call inside an approval window show nobody anything. A forced
+    /// prompt (`get_secret_for_env`, confirmations, `unlock`) is held to it.
+    #[tokio::test]
+    async fn calls_that_ask_nobody_are_not_held_to_the_limit() {
+        let approval = showing(ApprovalDecision::ApprovedForWindow, 40);
+        let (exec, _dir) = exec_with(approval.clone(), None);
+        let long = format!("GET /{}", "x".repeat(400));
+
+        let _ = exec
+            .authorise(&preset(ApprovalPolicy::Auto), "proxy_http", &long, false)
+            .await
+            .unwrap();
+        let err = exec
+            .authorise(&preset(ApprovalPolicy::Deny), "proxy_http", &long, false)
+            .await
+            .unwrap_err();
+        assert!(matches!(err, WardenError::ApprovalDenied), "{err:?}");
+        assert_eq!(approval.calls(), 0);
+
+        let p = preset_with_window(Some(600));
+        let _ = exec
+            .authorise(&p, "proxy_http", "GET /users", false)
+            .await
+            .unwrap();
+        let _ = exec
+            .authorise(&p, "proxy_http", &long, false)
+            .await
+            .unwrap();
+        assert_eq!(approval.calls(), 1);
+        let e = &exec.audit.recent(1).unwrap()[0];
+        assert_eq!(e.decision, Some(AuditDecision::Windowed));
+
+        let err = exec
+            .authorise(&p, "proxy_http", &long, true)
+            .await
+            .unwrap_err();
+        assert!(matches!(err, WardenError::Validation(_)), "{err:?}");
+        assert_eq!(approval.calls(), 1);
     }
 
     // -------- time-boxed approvals --------
@@ -912,10 +1289,12 @@ mod tests {
         let (exec, _dir) = exec_with(counter.clone(), None);
         let p = preset_with_window(Some(600));
 
-        exec.authorise(&p, "proxy_http", "GET /a", false)
+        let _ = exec
+            .authorise(&p, "proxy_http", "GET /a", false)
             .await
             .unwrap();
-        exec.authorise(&p, "proxy_http", "GET /b", false)
+        let _ = exec
+            .authorise(&p, "proxy_http", "GET /b", false)
             .await
             .unwrap();
 
@@ -945,11 +1324,13 @@ mod tests {
         let (exec, _dir) = exec_with_clock(counter.clone(), clock.clone());
         let p = preset_with_window(Some(60));
 
-        exec.authorise(&p, "proxy_http", "first", false)
+        let _ = exec
+            .authorise(&p, "proxy_http", "first", false)
             .await
             .unwrap();
         clock.advance(Duration::from_secs(61));
-        exec.authorise(&p, "proxy_http", "second", false)
+        let _ = exec
+            .authorise(&p, "proxy_http", "second", false)
             .await
             .unwrap();
 
@@ -987,7 +1368,8 @@ mod tests {
         let (exec, _dir) = exec_with_clock(approval.clone(), clock.clone());
         let p = preset_with_window(Some(600));
 
-        exec.authorise(&p, "proxy_http", "first", false)
+        let _ = exec
+            .authorise(&p, "proxy_http", "first", false)
             .await
             .unwrap();
         let until = approval.seen.lock().unwrap()[0].window_until.unwrap();
@@ -1001,12 +1383,14 @@ mod tests {
         );
 
         clock.advance(Duration::from_secs(559));
-        exec.authorise(&p, "proxy_http", "inside", false)
+        let _ = exec
+            .authorise(&p, "proxy_http", "inside", false)
             .await
             .unwrap();
         assert_eq!(approval.seen.lock().unwrap().len(), 1, "still inside");
         clock.advance(Duration::from_secs(1));
-        exec.authorise(&p, "proxy_http", "at the deadline", false)
+        let _ = exec
+            .authorise(&p, "proxy_http", "at the deadline", false)
             .await
             .unwrap();
         assert_eq!(
@@ -1025,8 +1409,8 @@ mod tests {
         let (exec, _dir) = exec_with(counter.clone(), None);
         let p = preset_with_window(Some(600));
 
-        exec.authorise(&p, "proxy_http", "x", false).await.unwrap();
-        exec.authorise(&p, "ssh_exec", "y", false).await.unwrap();
+        let _ = exec.authorise(&p, "proxy_http", "x", false).await.unwrap();
+        let _ = exec.authorise(&p, "ssh_exec", "y", false).await.unwrap();
 
         assert_eq!(
             counter.calls.load(Ordering::SeqCst),
@@ -1044,8 +1428,8 @@ mod tests {
         let (exec, _dir) = exec_with(counter.clone(), None);
         let p = preset_with_window(Some(600));
 
-        exec.authorise(&p, "proxy_http", "x", false).await.unwrap();
-        exec.authorise(&p, "proxy_http", "x", true).await.unwrap();
+        let _ = exec.authorise(&p, "proxy_http", "x", false).await.unwrap();
+        let _ = exec.authorise(&p, "proxy_http", "x", true).await.unwrap();
 
         assert_eq!(
             counter.calls.load(Ordering::SeqCst),
@@ -1064,9 +1448,9 @@ mod tests {
         let p = preset_with_window(Some(600));
 
         // force_prompt=true on first call — must be demoted, no window registered.
-        exec.authorise(&p, "proxy_http", "x", true).await.unwrap();
+        let _ = exec.authorise(&p, "proxy_http", "x", true).await.unwrap();
         // Subsequent normal call must STILL prompt.
-        exec.authorise(&p, "proxy_http", "x", false).await.unwrap();
+        let _ = exec.authorise(&p, "proxy_http", "x", false).await.unwrap();
 
         assert_eq!(counter.calls.load(Ordering::SeqCst), 2);
     }
@@ -1083,8 +1467,8 @@ mod tests {
             ..preset(ApprovalPolicy::Auto)
         };
 
-        exec.authorise(&p, "proxy_http", "x", false).await.unwrap();
-        exec.authorise(&p, "proxy_http", "y", false).await.unwrap();
+        let _ = exec.authorise(&p, "proxy_http", "x", false).await.unwrap();
+        let _ = exec.authorise(&p, "proxy_http", "y", false).await.unwrap();
 
         assert_eq!(
             counter.calls.load(Ordering::SeqCst),
@@ -1208,7 +1592,7 @@ mod tests {
             &exec,
             "deploy",
             "sftp_transfer",
-            "sftp get /etc/passwd ↔ /tmp/passwd",
+            "sftp get h:/etc/passwd ↔ /tmp/passwd",
             &err,
         );
     }
@@ -1296,8 +1680,8 @@ mod tests {
         let (exec, _dir) = exec_with(counter.clone(), None);
         let p = preset_with_window(None);
 
-        exec.authorise(&p, "proxy_http", "x", false).await.unwrap();
-        exec.authorise(&p, "proxy_http", "x", false).await.unwrap();
+        let _ = exec.authorise(&p, "proxy_http", "x", false).await.unwrap();
+        let _ = exec.authorise(&p, "proxy_http", "x", false).await.unwrap();
 
         assert_eq!(
             counter.calls.load(Ordering::SeqCst),
@@ -1315,9 +1699,9 @@ mod tests {
             calls: AtomicUsize::new(0),
         });
         let (exec, _audit_dir) = exec_with(counter.clone(), None);
-        let exec = exec.with_lock(lock_path.clone());
+        let exec = exec.with_lock(vec![lock_path.clone()]);
         let p = preset_with_window(Some(600));
-        exec.authorise(&p, "proxy_http", "x", false).await.unwrap();
+        let _ = exec.authorise(&p, "proxy_http", "x", false).await.unwrap();
         assert!(exec.active_window(&p.name, "proxy_http").await.is_some());
 
         exec.check_lock(&p.name, "proxy_http", "GET /x")
@@ -1470,5 +1854,160 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(anchored.seq, 3);
+    }
+
+    /// Counts `record_outcome` per event, for the one-outcome rule.
+    struct OutcomeCounter {
+        inner: LocalSqlite,
+        outcomes: std::sync::Mutex<HashMap<i64, usize>>,
+    }
+
+    impl AuditSink for OutcomeCounter {
+        fn record_pending(&self, preset: &str, action: &str, summary: &str) -> Result<i64> {
+            self.inner.record_pending(preset, action, summary)
+        }
+        fn record_decision(&self, id: i64, d: AuditDecision) -> Result<()> {
+            self.inner.record_decision(id, d)
+        }
+        fn record_windowed(&self, id: i64, via: i64) -> Result<()> {
+            self.inner.record_windowed(id, via)
+        }
+        fn record_outcome(&self, id: i64, o: AuditOutcome) -> Result<()> {
+            *self.outcomes.lock().unwrap().entry(id).or_default() += 1;
+            self.inner.record_outcome(id, o)
+        }
+        fn recent(&self, limit: usize) -> Result<Vec<mcp_warden_core::audit::AuditEvent>> {
+            self.inner.recent(limit)
+        }
+        fn since(
+            &self,
+            ts: chrono::DateTime<chrono::Utc>,
+        ) -> Result<Vec<mcp_warden_core::audit::AuditEvent>> {
+            self.inner.since(ts)
+        }
+    }
+
+    /// An approval prompt nobody ever answers.
+    struct Unanswered;
+
+    #[async_trait]
+    impl ApprovalTransport for Unanswered {
+        async fn request(
+            &self,
+            _r: ApprovalRequest,
+        ) -> mcp_warden_core::error::Result<ApprovalDecision> {
+            std::future::pending().await
+        }
+    }
+
+    /// Audit 2026-12, L1. Every event `authorise` opens ends with exactly
+    /// one outcome, whichever way the call ends: run, failed, dropped after
+    /// approval, denied, timed out, refused unasked, a prompt that could
+    /// not be shown, or a call dropped while its prompt was open.
+    #[tokio::test]
+    async fn every_event_gets_exactly_one_outcome() {
+        let dir = tempfile::tempdir().unwrap();
+        let audit = Arc::new(OutcomeCounter {
+            inner: LocalSqlite::open(&dir.path().join("audit.db")).unwrap(),
+            outcomes: Default::default(),
+        });
+        let exec = |approval: Arc<dyn ApprovalTransport>| {
+            ActionExecutor::new(
+                Arc::new(InMemoryKeychain::new()),
+                approval,
+                None,
+                audit.clone(),
+            )
+        };
+        let approving = exec(Arc::new(DecidingApproval {
+            decision: ApprovalDecision::ApprovedForWindow,
+            calls: AtomicUsize::new(0),
+        }));
+        let windowed = preset_with_window(Some(600));
+
+        // Approved and ran; then inside the window, failed.
+        let call = approving
+            .authorise(&windowed, "proxy_http", "GET /a", false)
+            .await
+            .unwrap();
+        call.ok(200).unwrap();
+        let call = approving
+            .authorise(&windowed, "proxy_http", "GET /b", false)
+            .await
+            .unwrap();
+        let failed: Result<()> = Err(WardenError::Executor("upstream down".into()));
+        assert!(call.finish(failed, |_| 200).is_err());
+        // Auto, then dropped by an early return.
+        drop(
+            approving
+                .authorise(&preset(ApprovalPolicy::Auto), "proxy_http", "GET /c", false)
+                .await
+                .unwrap(),
+        );
+        // Denied by policy; refused unasked (too long to show).
+        let _ = approving
+            .authorise(&preset(ApprovalPolicy::Deny), "proxy_http", "GET /d", false)
+            .await
+            .unwrap_err();
+        let long = "x".repeat(10_000);
+        let _ = approving
+            .authorise(&preset(ApprovalPolicy::Prompt), "proxy_http", &long, true)
+            .await
+            .unwrap_err();
+        // Timed out; a prompt that could not be shown.
+        let timing_out = exec(Arc::new(DecidingApproval {
+            decision: ApprovalDecision::Timeout,
+            calls: AtomicUsize::new(0),
+        }));
+        let _ = timing_out
+            .authorise(
+                &preset(ApprovalPolicy::Prompt),
+                "proxy_http",
+                "GET /e",
+                false,
+            )
+            .await
+            .unwrap_err();
+        let _ = exec(Arc::new(FailingApproval))
+            .authorise(
+                &preset(ApprovalPolicy::Prompt),
+                "proxy_http",
+                "GET /f",
+                false,
+            )
+            .await
+            .unwrap_err();
+        // Dropped while the prompt is open (the client cancelled it).
+        let waiting = exec(Arc::new(Unanswered));
+        let cancelled = tokio::time::timeout(
+            Duration::from_millis(50),
+            waiting.authorise(
+                &preset(ApprovalPolicy::Prompt),
+                "proxy_http",
+                "GET /g",
+                false,
+            ),
+        )
+        .await;
+        assert!(cancelled.is_err(), "the prompt is never answered");
+
+        let events = audit.recent(20).unwrap();
+        assert_eq!(events.len(), 8);
+        let counts = audit.outcomes.lock().unwrap().clone();
+        for e in &events {
+            assert_eq!(counts.get(&e.id), Some(&1), "{e:?}");
+        }
+        let outcome = |summary: &str| {
+            let e = events.iter().find(|e| e.summary == summary).unwrap();
+            match &e.outcome {
+                Some(AuditOutcome::Err { message }) => message.clone(),
+                other => panic!("{summary}: {other:?}"),
+            }
+        };
+        assert_eq!(outcome("GET /b"), "executor: upstream down");
+        assert_eq!(outcome("GET /c"), NOT_FINISHED);
+        assert_eq!(outcome("GET /g"), NOT_DECIDED);
+        let g = events.iter().find(|e| e.summary == "GET /g").unwrap();
+        assert_eq!(g.decision, None, "nobody decided");
     }
 }

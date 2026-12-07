@@ -3,10 +3,20 @@ use predicates::prelude::*;
 use std::fs;
 use std::path::Path;
 
+/// Every command runs with the in-memory keychain, and with an account dir
+/// (the debug-only `MCP_WARDEN_ACCOUNT_DIR`) under the target dir that no
+/// test locks, so no test reads or writes the developer's real home. A test
+/// that runs `lock` sets an account dir of its own.
 fn cmd() -> Command {
     let mut c = Command::cargo_bin("mcp-warden").unwrap();
-    c.env("MCP_WARDEN_BACKEND", "memory");
+    c.env("MCP_WARDEN_BACKEND", "memory")
+        .env("MCP_WARDEN_ACCOUNT_DIR", unlocked_account_dir());
     c
+}
+
+/// An account dir nobody locks; it is not even created.
+fn unlocked_account_dir() -> std::path::PathBuf {
+    Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("account-{}", std::process::id()))
 }
 
 /// Seed a config dir with a single preset that has approval = "prompt"
@@ -150,6 +160,30 @@ fn approval_command_sets_one_named_commands_policy() {
         .failure();
 }
 
+/// Audit 2026-12, X3: a window over the maximum (24 hours) is refused and
+/// the config is left as it was.
+#[test]
+fn approval_command_refuses_a_window_over_the_maximum() {
+    let tmp = tempfile::tempdir().unwrap();
+    seed_prompt_preset(tmp.path());
+    let before = fs::read_to_string(tmp.path().join("config.toml")).unwrap();
+    for window in ["86401", "9223372036854775807"] {
+        cmd()
+            .env("MCP_WARDEN_CONFIG_DIR", tmp.path())
+            .args(["approval", "github-read", "prompt", "--window", window])
+            .assert()
+            .failure()
+            .stderr(predicate::str::contains("maximum of 86400"));
+    }
+    let after = fs::read_to_string(tmp.path().join("config.toml")).unwrap();
+    assert_eq!(before, after);
+    cmd()
+        .env("MCP_WARDEN_CONFIG_DIR", tmp.path())
+        .args(["approval", "github-read", "prompt", "--window", "86400"])
+        .assert()
+        .success();
+}
+
 #[test]
 fn approval_command_window_zero_clears_field() {
     let tmp = tempfile::tempdir().unwrap();
@@ -192,6 +226,37 @@ fn approval_command_clears_window_when_switching_to_deny() {
     let cfg = fs::read_to_string(tmp.path().join("config.toml")).unwrap();
     assert!(!cfg.contains("approval_window_seconds"), "{cfg}");
     assert!(cfg.contains("approval = \"deny\""), "{cfg}");
+}
+
+/// Audit 2026-12, X2 (b): `approval telegram-confirm` needs a Telegram
+/// section, and `--without-desktop` belongs to it alone — and, on macOS and
+/// Windows, to nothing at all.
+#[test]
+fn telegram_confirm_refuses_what_it_cannot_confirm() {
+    let tmp = tempfile::tempdir().unwrap();
+    seed_prompt_preset(tmp.path());
+    cmd()
+        .env("MCP_WARDEN_CONFIG_DIR", tmp.path())
+        .args(["approval", "telegram-confirm"])
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("no [approval.telegram]"));
+    cmd()
+        .env("MCP_WARDEN_CONFIG_DIR", tmp.path())
+        .args(["approval", "github-read", "prompt", "--without-desktop"])
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("telegram-confirm"));
+    let cfg = fs::read_to_string(tmp.path().join("config.toml")).unwrap();
+    assert!(cfg.contains("approval = \"prompt\""), "{cfg}");
+    if cfg!(any(target_os = "macos", windows)) {
+        cmd()
+            .env("MCP_WARDEN_CONFIG_DIR", tmp.path())
+            .args(["approval", "telegram-confirm", "--without-desktop"])
+            .assert()
+            .failure()
+            .stderr(predicate::str::contains("only on Linux"));
+    }
 }
 
 const OPEN_PATHS_WARNING: &str =
@@ -965,12 +1030,26 @@ fn run_refuses_missing_secret_unknown_server_and_lock_without_stdout() {
         "keychain has no 'server/gh/TOKEN'",
     ));
     run("nope").stderr(predicate::str::contains("no [[server]] named 'nope'"));
+    let account = tempfile::tempdir().unwrap();
     cmd()
         .env("MCP_WARDEN_CONFIG_DIR", tmp.path())
+        .env("MCP_WARDEN_ACCOUNT_DIR", account.path())
         .args(["lock"])
         .assert()
         .success();
     run("gh").stderr(predicate::str::contains("locked"));
+    // A wrapped server started on another config dir is stopped by the
+    // account's lock (audit 2026-12, X8).
+    let other = tempfile::tempdir().unwrap();
+    cmd()
+        .env("MCP_WARDEN_CONFIG_DIR", other.path())
+        .env("MCP_WARDEN_ACCOUNT_DIR", account.path())
+        .env("MCP_WARDEN_APPROVAL_TRANSPORT", "test-deny")
+        .args(["run", "gh"])
+        .assert()
+        .failure()
+        .stdout("")
+        .stderr(predicate::str::contains("locked"));
 }
 
 /// A token-shaped fake, built at runtime so no token literal sits in the

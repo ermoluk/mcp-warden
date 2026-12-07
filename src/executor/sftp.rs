@@ -1,5 +1,4 @@
 use crate::executor::ActionExecutor;
-use mcp_warden_core::audit::AuditOutcome;
 use mcp_warden_core::config::Preset;
 use mcp_warden_core::error::{Result, WardenError};
 use russh::client::{self, Handler};
@@ -311,7 +310,7 @@ pub async fn run(
         local: &local,
     };
     super::policy::check_request(preset, &request).inspect_err(|e| {
-        let summary = super::summary::sftp(dir_str, &remote, &local);
+        let summary = super::summary::sftp(dir_str, preset.host.as_deref(), &remote, &local);
         actx.record_refused(&preset.name, "sftp_transfer", &summary, e)
     })?;
     // The prompt names the file that will really be read or written: the
@@ -322,8 +321,8 @@ pub async fn run(
     } else {
         format!("{} (given as {local})", resolved.display())
     };
-    let summary = super::summary::sftp(dir_str, &remote, &shown);
-    let event_id = actx
+    let summary = super::summary::sftp(dir_str, preset.host.as_deref(), &remote, &shown);
+    let call = actx
         .authorise(preset, "sftp_transfer", &summary, false)
         .await?;
 
@@ -334,23 +333,13 @@ pub async fn run(
             .timeout_seconds
             .unwrap_or(super::limits::DEFAULT_SFTP_TIMEOUT_SECS),
     );
-    let bytes = tokio::time::timeout(
+    let transferred = tokio::time::timeout(
         timeout,
         transfer_inner(actx, preset, &direction, &remote, &local),
     )
     .await
-    .unwrap_or_else(|_| Err(WardenError::Executor("sftp timeout".into())))
-    .inspect_err(|e| {
-        let _ = actx.audit.record_outcome(
-            event_id,
-            AuditOutcome::Err {
-                message: e.to_string(),
-            },
-        );
-    })?;
-
-    actx.audit
-        .record_outcome(event_id, AuditOutcome::Ok { status: 200 })?;
+    .unwrap_or_else(|_| Err(WardenError::Executor("sftp timeout".into())));
+    let bytes = call.finish(transferred, |_| 200)?;
     Ok(SftpTransferResponse {
         bytes,
         direction: dir_str.into(),
@@ -737,6 +726,7 @@ pub(crate) mod tests {
         .await;
         let summary = approval.shown.lock().unwrap()[0].summary.clone();
         let resolved = real.join("data/x.log").display().to_string();
+        assert!(summary.starts_with("sftp get h:/srv/app/x ↔ "), "{summary}");
         assert!(summary.contains(&format!("↔ {resolved}")), "{summary}");
         assert!(summary.contains(&given), "{summary}");
     }

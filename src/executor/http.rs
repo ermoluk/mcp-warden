@@ -1,6 +1,5 @@
 use crate::executor::ActionExecutor;
 use crate::executor::policy::{Request, check_request};
-use mcp_warden_core::audit::AuditOutcome;
 use mcp_warden_core::config::Preset;
 use mcp_warden_core::error::{Result, WardenError};
 use percent_encoding::percent_decode_str;
@@ -308,27 +307,35 @@ pub async fn execute(
         query: req.query.as_ref(),
         body: req.body.as_ref(),
     };
-    let mut url = check_request(preset, &request)
+    let url = check_request(preset, &request)
         .and_then(|()| validated_url(preset, &method_upper, &req.path))
         .inspect_err(|e| exec.record_refused(&preset.name, "proxy_http", &summary, e))?;
-    let event_id = exec
+    let call = exec
         .authorise(preset, "proxy_http", &summary, false)
         .await?;
+    // One place records how the call ended, whichever step it ended at.
+    let result = send(exec, preset, req, url, &method_upper).await;
+    call.finish(result, |resp| resp.status)
+}
 
+/// The authorised part of `proxy_http`: read the credential (only now),
+/// send the request and read the response. Every error it returns is
+/// scrubbed of the credential, so the agent and the audit log can both
+/// have it.
+async fn send(
+    exec: &ActionExecutor,
+    preset: &Preset,
+    req: HttpRequest,
+    mut url: Url,
+    method_upper: &str,
+) -> Result<HttpResponse> {
     let mut credential = super::auth::load(exec.keychain.as_ref(), preset)?;
     // OAuth2: this call's access token, minted now and dropped with the call.
     if let Err(e) = credential
-        .prepare(exec.keychain.as_ref(), exec.state_dir.as_deref(), preset)
+        .prepare(exec.keychain.as_ref(), exec.oauth2_locks(), preset)
         .await
     {
-        let e = credential.forms().scrub_error(e);
-        let _ = exec.audit.record_outcome(
-            event_id,
-            AuditOutcome::Err {
-                message: e.to_string(),
-            },
-        );
-        return Err(e);
+        return Err(credential.forms().scrub_error(e));
     }
 
     if let Some(q) = &req.query {
@@ -353,40 +360,19 @@ pub async fn execute(
         .and_then(|mut request| {
             credential.sign(&mut request, exec.clock.now_utc().into())?;
             Ok(request)
-        });
-    let request = match request {
-        Ok(r) => r,
-        Err(e) => {
-            let e = credential.forms().scrub_error(e);
-            let _ = exec.audit.record_outcome(
-                event_id,
-                AuditOutcome::Err {
-                    message: e.to_string(),
-                },
-            );
-            return Err(e);
-        }
-    };
+        })
+        .map_err(|e| credential.forms().scrub_error(e))?;
 
     // An upstream that reflects the request would otherwise hand the agent
     // the credential (invariants 1–2): the body, and any error text, are
     // scrubbed of every form it was sent in.
     let forms = credential.forms();
     drop(credential);
-    let resp = match client.execute(request).await {
-        Ok(r) => r,
-        Err(e) => {
-            let mut message = error_text(e);
-            forms.scrub_text(&mut message);
-            let _ = exec.audit.record_outcome(
-                event_id,
-                AuditOutcome::Err {
-                    message: message.clone(),
-                },
-            );
-            return Err(WardenError::Executor(message));
-        }
-    };
+    let resp = client.execute(request).await.map_err(|e| {
+        let mut message = error_text(e);
+        forms.scrub_text(&mut message);
+        WardenError::Executor(message)
+    })?;
     let status = resp.status().as_u16();
     // At most `max_response_bytes` of it; `null` if it isn't JSON.
     let (mut body, mut notice) = super::response::read_body(resp, preset).await;
@@ -403,8 +389,6 @@ pub async fn execute(
             preset.name
         );
     }
-    exec.audit
-        .record_outcome(event_id, AuditOutcome::Ok { status })?;
     Ok(HttpResponse {
         status,
         body,

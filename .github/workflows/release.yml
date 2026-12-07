@@ -71,7 +71,10 @@ jobs:
           esac
       # The OS keychain on Linux is the kernel keyring, reached through raw
       # syscalls (linux-keyutils): this checks it works from a static musl
-      # binary as well as from the glibc one.
+      # binary as well as from the glibc one. Replacing or removing an entry
+      # that exists asks a human first (audit 2026-12, X9); the runner has
+      # no desktop session to ask in, so both must be refused and the entry
+      # stay. Removing an entry that does not exist asks nobody.
       - name: Kernel keyring round trip
         if: runner.os == 'Linux'
         shell: bash
@@ -83,11 +86,16 @@ jobs:
           mkdir -p "$MCP_WARDEN_CONFIG_DIR"
           printf 'smoke-value\n' | "$bin" secret add warden-smoke
           "$bin" secret list | grep -qx warden-smoke
-          "$bin" secret remove warden-smoke
-          if "$bin" secret list | grep -qx warden-smoke; then
-            echo "::error::secret still listed after removal"
+          if printf 'other-value\n' | "$bin" secret add warden-smoke; then
+            echo "::error::an existing secret was replaced without asking"
             exit 1
           fi
+          if "$bin" secret remove warden-smoke; then
+            echo "::error::an existing secret was removed without asking"
+            exit 1
+          fi
+          "$bin" secret list | grep -qx warden-smoke
+          "$bin" secret remove warden-smoke-absent
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: bin-${{ matrix.target }}

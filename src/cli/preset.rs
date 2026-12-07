@@ -26,9 +26,10 @@ pub enum PresetCmd {
     /// starts; `mcp-warden lock` stops running servers immediately.
     Revoke { name: String },
     /// Confirm `auto` presets through the approval prompt. An `auto` preset
-    /// runs without asking only in the exact form a human confirmed; any
-    /// edit to it voids the confirmation. Without names: every `auto`
-    /// preset not confirmed as it is now.
+    /// runs without asking only in the exact form a human confirmed, in the
+    /// config dir it was confirmed in; any edit to it voids the
+    /// confirmation. Without names: every `auto` preset not confirmed as it
+    /// is now in this config dir.
     Confirm { names: Vec<String> },
     /// Generate a preset from a built-in template for common APIs
     /// (github-read, notion-read, openai-chat, …). Use `--list` to see
@@ -180,6 +181,7 @@ pub struct AddQueryArgs {
 pub async fn run(
     cmd: PresetCmd,
     config_path: &Path,
+    account_dir: Option<&Path>,
     store: std::sync::Arc<dyn KeychainStore>,
 ) -> Result<()> {
     let kc = store.as_ref();
@@ -188,24 +190,24 @@ pub async fn run(
             let name = args.name.clone();
             add(*args, config_path, kc)?;
             // An auto preset counts only once a human confirms it.
-            crate::cli::confirm::confirm_if_auto(&name, config_path, store).await
+            crate::cli::confirm::confirm_if_auto(&name, config_path, account_dir, store).await
         }
         PresetCmd::AddQuery(args) => {
             let name = args.preset.clone();
             add_query(args, config_path, kc)?;
-            crate::cli::confirm::confirm_if_auto(&name, config_path, store).await
+            crate::cli::confirm::confirm_if_auto(&name, config_path, account_dir, store).await
         }
         PresetCmd::List => list(config_path),
-        PresetCmd::Test(args) => test_preset(args, config_path, kc),
+        PresetCmd::Test(args) => test_preset(args, config_path, account_dir, kc),
         PresetCmd::Grant(args) => {
             let name = args.name.clone();
             grant(args, config_path)?;
             // A longer window for an auto preset is a new confirmation.
-            crate::cli::confirm::confirm_if_auto(&name, config_path, store).await
+            crate::cli::confirm::confirm_if_auto(&name, config_path, account_dir, store).await
         }
         PresetCmd::Revoke { name } => revoke(&name, config_path),
         PresetCmd::Confirm { names } => {
-            crate::cli::confirm::confirm_cmd(names, config_path, store).await
+            crate::cli::confirm::confirm_cmd(names, config_path, account_dir, store).await
         }
         PresetCmd::Scaffold(args) => scaffold(args, config_path),
         PresetCmd::FromOpenapi(args) => from_openapi(args, config_path).await,
@@ -841,7 +843,12 @@ impl TestArgs {
     }
 }
 
-fn test_preset(args: TestArgs, config_path: &Path, kc: &dyn KeychainStore) -> Result<()> {
+fn test_preset(
+    args: TestArgs,
+    config_path: &Path,
+    account_dir: Option<&Path>,
+    kc: &dyn KeychainStore,
+) -> Result<()> {
     let raw = fs::read_to_string(config_path).map_err(WardenError::Io)?;
     let cfg: Config = toml::from_str(&raw).map_err(|e| WardenError::Config(e.to_string()))?;
     let nulls = vec![serde_json::Value::Null; args.params];
@@ -862,11 +869,9 @@ fn test_preset(args: TestArgs, config_path: &Path, kc: &dyn KeychainStore) -> Re
     let p = cfg
         .find(&args.name)
         .ok_or_else(|| WardenError::PresetNotFound(args.name.clone()))?;
-    let lock_path = config_path
-        .parent()
-        .unwrap_or(Path::new("."))
-        .join(crate::executor::lock::LOCK_FILE);
-    let verdict = if crate::executor::lock::is_present(&lock_path) {
+    let lock_paths =
+        crate::executor::lock::paths(config_path.parent().unwrap_or(Path::new(".")), account_dir);
+    let verdict = if crate::executor::lock::any_present(&lock_paths) {
         Verdict::Refused(WardenError::Locked.to_string())
     } else {
         simulate(p, &request, chrono::Utc::now())
