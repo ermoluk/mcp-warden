@@ -328,8 +328,12 @@ scopes = ["https://www.googleapis.com/auth/drive.readonly"]
   client secret and the refresh token.
 - When the provider rotates the refresh token, the new one is written back to
   `refresh_token`'s keychain entry, under a lock shared by every mcp-warden
-  process. That entry may not be used by anything else. If storing it fails,
-  the call fails and says so.
+  process on the config dir. That entry may not be used by anything else, and
+  it is written back only over a token stored with `mcp-warden secret add`
+  while this preset (same `token_url` and `client_id`) is in the config: add
+  the preset first, then the token. If storing it fails, or the stored token
+  was not added that way, the call fails and says so; `mcp-warden doctor`
+  lists refresh tokens a rotation would not replace.
 - `get_secret_for_env` never reveals an OAuth2 preset's secrets.
 - A failing token endpoint is reported by status and `error` code only.
 

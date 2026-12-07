@@ -152,7 +152,8 @@ implementations that talk to the outside world.
 - `core/src/commands.rs` — named SSH commands: template checks at startup,
   `render` for `ssh_run`.
 - `core/src/stamp.rs` — confirmations of `auto` presets and wrapped servers
-  (HMAC stamps); `is_reserved_name` (`stamp/`, `audit/`).
+  (HMAC stamps), records of stored OAuth2 refresh tokens (rotation writes
+  back only over a recorded value); `is_reserved_name` (`stamp/`, `audit/`).
 - `core/src/audit/` — append-only event log; `chain.rs` is the hash chain,
   `anchor.rs` its keychain anchor.
 - `core/src/presets/` — preset source abstraction.

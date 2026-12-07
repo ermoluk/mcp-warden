@@ -29,8 +29,17 @@
 //! A stamp from before (a bare HMAC, no dir) still counts in the account's
 //! own config dir — found from the OS account, never the environment — and
 //! nowhere else; the next confirmation there replaces it.
+//!
+//! The same key signs the record of what an OAuth2 refresh token was stored
+//! for (`stamp/oauth2/<entry>`): the token endpoint, the client id and the
+//! value itself. `secret add` writes it when the config names the entry as
+//! a preset's refresh token, and a rotated token is written back to the
+//! entry only if the record matches the value it replaces and the preset
+//! asking (audit 2026-12, X11). It is no human confirmation — storing a new
+//! entry asks nobody — but replacing a value asks (X9), so a record never
+//! makes an existing entry writable without that ask.
 
-use crate::config::{ApprovalPolicy, Config, Preset, TelegramConfig, WrappedServer};
+use crate::config::{ApprovalPolicy, Auth, Config, Preset, TelegramConfig, WrappedServer};
 use crate::error::Result;
 use crate::keychain::KeychainStore;
 use crate::secret::Secret;
@@ -228,6 +237,93 @@ pub fn server_stamp_name(name: &str) -> String {
     format!("stamp/server/{name}")
 }
 
+/// The keychain entry that records what the refresh token in `entry` was
+/// stored for.
+pub fn refresh_token_stamp_name(entry: &str) -> String {
+    format!("stamp/oauth2/{entry}")
+}
+
+/// The entry of `p`'s refresh token, and what a record of `token` in it
+/// binds: SHA-256, hex, of the token endpoint, the client id and the
+/// token's own SHA-256. `None` for a preset without a refresh token.
+fn refresh_token_fingerprint<'p>(p: &'p Preset, token: &Secret) -> Option<(&'p str, String)> {
+    let entry = p.refresh_token_entry()?;
+    let Some(Auth::Oauth2 {
+        token_url,
+        client_id,
+        ..
+    }) = &p.auth
+    else {
+        return None;
+    };
+    let token = hash(token.expose().as_bytes());
+    let bound = serde_json::to_vec(&[token_url.as_str(), client_id.as_str(), token.as_str()])
+        .unwrap_or_default();
+    Some((entry, hash(&bound)))
+}
+
+/// HMAC-SHA256 of a refresh token's record, hex. The leading label keeps
+/// it apart from the stamps of confirmations.
+fn sign_refresh_token(key: &Secret, entry: &str, fingerprint: &str) -> String {
+    mac(
+        key,
+        &[
+            b"mcp-warden oauth2 refresh token v1\n",
+            entry.as_bytes(),
+            b"\n",
+            fingerprint.as_bytes(),
+        ],
+    )
+}
+
+/// Whether `token`, read from `p`'s refresh-token entry, is the value
+/// `secret add` stored there as the refresh token of a preset with this
+/// token endpoint and client id, or the one a rotation from it wrote. A
+/// rotated token is written back only then: any preset — one an agent
+/// wrote into a config dir of its own — may name any entry as its refresh
+/// token, and its token endpoint would otherwise replace that entry's
+/// value with one of its choosing (audit 2026-12, X11).
+pub fn refresh_token_state(
+    kc: &dyn KeychainStore,
+    p: &Preset,
+    token: &Secret,
+) -> Result<Confirmation> {
+    let Some((entry, fingerprint)) = refresh_token_fingerprint(p, token) else {
+        return Ok(Confirmation::Missing);
+    };
+    let stamp_name = refresh_token_stamp_name(entry);
+    let Some(stored) = kc.get(&stamp_name)? else {
+        return Ok(Confirmation::Missing);
+    };
+    let Some(key) = kc.get(KEY_ENTRY)? else {
+        return Ok(Confirmation::Changed);
+    };
+    Ok(
+        if sign_refresh_token(&key, &stamp_name, &fingerprint) == stored.expose() {
+            Confirmation::Confirmed
+        } else {
+            Confirmation::Changed
+        },
+    )
+}
+
+/// Record that `token` is now the value of `p`'s refresh-token entry,
+/// stored for this token endpoint and client id; it replaces the record of
+/// the value before. Only `secret add`, right after storing the value, and
+/// a rotation that [`refresh_token_state`] allowed may call this.
+pub fn record_refresh_token(kc: &dyn KeychainStore, p: &Preset, token: &Secret) -> Result<()> {
+    let Some((entry, fingerprint)) = refresh_token_fingerprint(p, token) else {
+        return Err(crate::error::WardenError::Validation(format!(
+            "preset '{}' has no OAuth2 refresh token",
+            p.name
+        )));
+    };
+    let key = signing_key(kc)?;
+    let stamp_name = refresh_token_stamp_name(entry);
+    let stamp = sign_refresh_token(&key, &stamp_name, &fingerprint);
+    kc.set(&stamp_name, Secret::new(stamp))
+}
+
 /// Whether the stamp under `entry` matches `fingerprint` in `scope`'s
 /// config dir. A stamp made in another dir does not count here.
 pub fn check(
@@ -276,18 +372,7 @@ pub fn check(
 /// dirs stay; in the account's own dir, a stamp from before dirs were named
 /// is replaced, so it cannot bring back what it confirmed.
 pub fn record(kc: &dyn KeychainStore, entry: &str, fingerprint: &str, scope: &Scope) -> Result<()> {
-    let key = match kc.get(KEY_ENTRY)? {
-        Some(key) => key,
-        None => {
-            let mut bytes = [0u8; 32];
-            getrandom::fill(&mut bytes).map_err(|e| {
-                crate::error::WardenError::Executor(format!("no randomness for the stamp key: {e}"))
-            })?;
-            let key = Secret::new(bytes.iter().map(|b| format!("{b:02x}")).collect());
-            kc.set(KEY_ENTRY, Secret::new(key.expose().to_string()))?;
-            key
-        }
-    };
+    let key = signing_key(kc)?;
     let tag = scope.tag();
     let mut kept: Vec<Token> = kc
         .get(entry)?
@@ -306,6 +391,20 @@ pub fn record(kc: &dyn KeychainStore, entry: &str, fingerprint: &str, scope: &Sc
     let excess = kept.len().saturating_sub(MAX_DIRS);
     let value: Vec<String> = kept[excess..].iter().map(Token::render).collect();
     kc.set(entry, Secret::new(value.join(" ")))
+}
+
+/// The key that signs stamps, created on first use.
+fn signing_key(kc: &dyn KeychainStore) -> Result<Secret> {
+    if let Some(key) = kc.get(KEY_ENTRY)? {
+        return Ok(key);
+    }
+    let mut bytes = [0u8; 32];
+    getrandom::fill(&mut bytes).map_err(|e| {
+        crate::error::WardenError::Executor(format!("no randomness for the stamp key: {e}"))
+    })?;
+    let key = Secret::new(bytes.iter().map(|b| format!("{b:02x}")).collect());
+    kc.set(KEY_ENTRY, Secret::new(key.expose().to_string()))?;
+    Ok(key)
 }
 
 /// HMAC-SHA256 over the entry name, the fingerprint and the config dir,
@@ -1070,5 +1169,125 @@ mod tests {
         );
         // Commands without their own policy follow the preset's.
         assert_eq!(presets[0].commands[1].approval, None);
+    }
+
+    // ---- Audit 2026-12, X11: who stored an OAuth2 refresh token ----------
+
+    fn oauth2(entry: &str) -> Preset {
+        toml::from_str(&format!(
+            r#"
+            name = "drive"
+            type = "http"
+            description = "Drive"
+            base_url = "https://www.googleapis.com"
+            allowed_methods = ["GET"]
+            approval = "prompt"
+            [auth]
+            type = "oauth2"
+            token_url = "https://oauth2.example.com/token"
+            client_id = "app"
+            grant = "refresh_token"
+            refresh_token = "{entry}"
+            "#
+        ))
+        .unwrap()
+    }
+
+    fn token(value: &str) -> Secret {
+        Secret::new(value.into())
+    }
+
+    /// A refresh token's record says that this value was stored in this
+    /// entry for a preset that fetches it from this token endpoint for this
+    /// client. Anything else — another value (the entry was written some
+    /// other way), another endpoint or client, another entry — does not
+    /// match it.
+    #[test]
+    fn a_refresh_token_record_holds_for_one_value_endpoint_and_client() {
+        let kc = InMemoryKeychain::new();
+        let p = oauth2("drive_rt");
+        assert_eq!(p.refresh_token_entry(), Some("drive_rt"));
+        let state = |p: &Preset, value: &str| refresh_token_state(&kc, p, &token(value)).unwrap();
+        assert_eq!(state(&p, "rt-1"), Confirmation::Missing);
+
+        record_refresh_token(&kc, &p, &token("rt-1")).unwrap();
+        assert_eq!(state(&p, "rt-1"), Confirmation::Confirmed);
+        assert!(kc.get("stamp/oauth2/drive_rt").unwrap().is_some());
+        // The entry holds another value than the one recorded.
+        assert_eq!(state(&p, "rt-2"), Confirmation::Changed);
+        // The X11 attack: a preset naming the entry fetches its token from
+        // elsewhere, or for another client.
+        let mut elsewhere = oauth2("drive_rt");
+        if let Some(crate::config::Auth::Oauth2 { token_url, .. }) = &mut elsewhere.auth {
+            *token_url = "https://attacker.example/token".into();
+        }
+        assert_eq!(state(&elsewhere, "rt-1"), Confirmation::Changed);
+        let mut other_client = oauth2("drive_rt");
+        if let Some(crate::config::Auth::Oauth2 { client_id, .. }) = &mut other_client.auth {
+            *client_id = "agent".into();
+        }
+        assert_eq!(state(&other_client, "rt-1"), Confirmation::Changed);
+        // The record of one entry says nothing about another.
+        kc.set(
+            "stamp/oauth2/gh_pat",
+            kc.get("stamp/oauth2/drive_rt").unwrap().unwrap(),
+        )
+        .unwrap();
+        assert_eq!(state(&oauth2("gh_pat"), "rt-1"), Confirmation::Changed);
+        // Nor does one written without the signing key.
+        let forged = InMemoryKeychain::new();
+        forged
+            .set(
+                "stamp/oauth2/drive_rt",
+                kc.get("stamp/oauth2/drive_rt").unwrap().unwrap(),
+            )
+            .unwrap();
+        assert_eq!(
+            refresh_token_state(&forged, &p, &token("rt-1")).unwrap(),
+            Confirmation::Changed
+        );
+        // Neither the preset's name nor its config dir is part of it: a
+        // preset that fetches the token from the same endpoint for the same
+        // client stores the provider's own next token, wherever it is.
+        let mut renamed = oauth2("drive_rt");
+        renamed.name = "gdrive".into();
+        assert_eq!(state(&renamed, "rt-1"), Confirmation::Confirmed);
+
+        // Recording the next value replaces the record.
+        record_refresh_token(&kc, &p, &token("rt-2")).unwrap();
+        assert_eq!(state(&p, "rt-2"), Confirmation::Confirmed);
+        assert_eq!(state(&p, "rt-1"), Confirmation::Changed);
+    }
+
+    /// Only an OAuth2 preset with grant = "refresh_token" has a refresh
+    /// token to record.
+    #[test]
+    fn only_a_refresh_token_preset_has_a_record() {
+        let kc = InMemoryKeychain::new();
+        let client_credentials: Preset = toml::from_str(
+            r#"
+            name = "m2m"
+            type = "http"
+            description = "x"
+            base_url = "https://api.example.com"
+            allowed_methods = ["GET"]
+            approval = "prompt"
+            [auth]
+            type = "oauth2"
+            token_url = "https://oauth2.example.com/token"
+            client_id = "app"
+            grant = "client_credentials"
+            client_secret = "cs"
+            "#,
+        )
+        .unwrap();
+        for p in [preset(""), client_credentials] {
+            assert_eq!(p.refresh_token_entry(), None);
+            assert!(record_refresh_token(&kc, &p, &token("x")).is_err());
+            assert_eq!(
+                refresh_token_state(&kc, &p, &token("x")).unwrap(),
+                Confirmation::Missing
+            );
+        }
     }
 }

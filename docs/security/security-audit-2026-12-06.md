@@ -112,7 +112,7 @@ Every confirmed finding is fixed on `security/audit-2026-12`, test first: the ex
 
 Found while fixing, not fixed in 0.6.2:
 
-- **X11 (Low).** An OAuth2 preset's refresh-token entry is checked as exclusive to that preset only within one config. A preset in another config dir — the agent's own — may name a live entry (another preset's token, a wrapped server's key); after one approved call (whose prompt names the agent's token endpoint), a rotated refresh token is written into that entry. The prompt shows the hostile host, so this is the T7 class, but the keychain write outlives the call and bypasses X9's ask.
+- **X11 (Low).** An OAuth2 preset's refresh-token entry is checked as exclusive to that preset only within one config. A preset in another config dir — the agent's own — may name a live entry (another preset's token, a wrapped server's key); after one approved call (whose prompt names the agent's token endpoint), a rotated refresh token is written into that entry. The prompt shows the hostile host, so this is the T7 class, but the keychain write outlives the call and bypasses X9's ask. *Fixed after 0.6.2 was prepared (CHANGELOG, Unreleased):* a rotated token is written back only over a value `secret add` stored as the refresh token of a preset with the same `token_url` and `client_id` (a signed record bound to the value, `stamp/oauth2/<entry>`), or that the rotation before wrote; exploit test `a_rotation_never_writes_an_entry_of_another_config_dir`.
 - The Linux notification and the TUI wait in a blocking thread, so a cancelled call's prompt stays visible until it times out (Q3); answering it does nothing, and the next call's prompt can appear beside it.
 
 ## Fuzzing

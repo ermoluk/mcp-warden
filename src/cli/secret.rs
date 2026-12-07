@@ -61,7 +61,17 @@ pub async fn run(
         SecretCmd::Add { name } => {
             let value = read_value(&name)?;
             let users = used_by(cfg.as_ref(), &name, config_dir);
-            add(&name, value, store.as_ref(), &users, exec).await
+            // The preset this entry is the refresh token of, if any: a
+            // rotated token is written back only over a value stored as its
+            // refresh token (X11). The config decides nothing more here: a
+            // record only says what the value was stored for, and storing
+            // over an existing value asks first.
+            let refresh_token_of = cfg.as_ref().and_then(|c| {
+                c.preset
+                    .iter()
+                    .find(|p| p.refresh_token_entry() == Some(&name))
+            });
+            add(&name, value, store.as_ref(), &users, refresh_token_of, exec).await
         }
         SecretCmd::List => list(store.as_ref()),
         SecretCmd::Remove { name } => {
@@ -74,17 +84,34 @@ pub async fn run(
 /// Store `value` under `name`. A new entry is stored unasked; one that
 /// exists is replaced only after a human approves it through `exec()`'s
 /// transport — denied, timed out or failed, it keeps its old value.
-/// `users` says in the prompt what uses the entry (`used_by`).
+/// `users` says in the prompt what uses the entry (`used_by`). When the
+/// entry is `refresh_token_of`'s refresh token, the stored value is
+/// recorded as that, so the provider's rotated tokens may replace it
+/// (`stamp::record_refresh_token`, audit 2026-12, X11).
 pub(crate) async fn add(
     name: &str,
     value: Secret,
     store: &dyn KeychainStore,
     users: &str,
+    refresh_token_of: Option<&mcp_warden_core::config::Preset>,
     exec: impl FnOnce() -> Result<ActionExecutor>,
 ) -> Result<()> {
+    let record = |stored: &str| -> Result<()> {
+        if let Some(p) = refresh_token_of {
+            mcp_warden_core::stamp::record_refresh_token(store, p, &value).inspect_err(|_| {
+                eprintln!(
+                    "{stored} '{name}', but could not record it as the refresh token of \
+                     preset '{}': a token the provider rotates will not be stored",
+                    p.name
+                )
+            })?;
+        }
+        Ok(())
+    };
     // Read the entry itself, not the index of names, which can miss one.
     if store.get(name)?.is_none() {
-        store.set(name, value)?;
+        store.set(name, Secret::new(value.expose().to_string()))?;
+        record("Stored")?;
         eprintln!("Stored '{name}'.");
         return Ok(());
     }
@@ -99,7 +126,11 @@ pub(crate) async fn add(
         )
         .await
         .inspect_err(|_| eprintln!("Not replaced: '{name}' keeps its old value."))?;
-    call.finish(store.set(name, value), |_| 200)?;
+    call.finish(
+        store.set(name, Secret::new(value.expose().to_string())),
+        |_| 200,
+    )?;
+    record("Replaced")?;
     eprintln!("Replaced '{name}'.");
     Ok(())
 }
@@ -308,6 +339,7 @@ mod tests {
             Secret::new("the agent's".into()),
             kc.as_ref(),
             users,
+            None,
             || Ok(exec),
         )
         .await
@@ -330,6 +362,7 @@ mod tests {
             Secret::new(replacement.into()),
             kc.as_ref(),
             users,
+            None,
             || Ok(exec),
         )
         .await
@@ -352,11 +385,106 @@ mod tests {
             Secret::new("v".into()),
             kc.as_ref(),
             "used by: preset gh",
+            None,
             || -> Result<ActionExecutor> { unreachable!("a new entry is stored unasked") },
         )
         .await
         .unwrap();
         assert_eq!(value(kc.as_ref(), "gh_pat").as_deref(), Some("v"));
+    }
+
+    fn drive() -> mcp_warden_core::config::Preset {
+        toml::from_str(
+            r#"
+            name = "drive"
+            type = "http"
+            description = "x"
+            base_url = "https://www.googleapis.com"
+            allowed_methods = ["GET"]
+            approval = "prompt"
+            [auth]
+            type = "oauth2"
+            token_url = "https://oauth2.googleapis.com/token"
+            client_id = "app"
+            grant = "refresh_token"
+            refresh_token = "drive_rt"
+            "#,
+        )
+        .unwrap()
+    }
+
+    fn recorded(kc: &dyn KeychainStore, p: &mcp_warden_core::config::Preset, v: &str) -> bool {
+        mcp_warden_core::stamp::refresh_token_state(kc, p, &Secret::new(v.into())).unwrap()
+            == mcp_warden_core::stamp::Confirmation::Confirmed
+    }
+
+    /// Audit 2026-12, X11: a rotated refresh token is written back only
+    /// over a value stored as that preset's refresh token. Storing it —
+    /// new, or replaced once a human approved — records that; a denied
+    /// replacement records nothing.
+    #[tokio::test]
+    async fn storing_a_refresh_token_records_it_for_its_preset() {
+        let p = drive();
+        let kc: Arc<dyn KeychainStore> = Arc::new(InMemoryKeychain::new());
+        add(
+            "drive_rt",
+            Secret::new("rt-1".into()),
+            kc.as_ref(),
+            "used by: preset drive",
+            Some(&p),
+            || -> Result<ActionExecutor> { unreachable!("a new entry is stored unasked") },
+        )
+        .await
+        .unwrap();
+        assert!(recorded(kc.as_ref(), &p, "rt-1"));
+
+        let (kc, exec, _, _dir) = setup(&[("drive_rt", "rt-1")], ApprovalDecision::Approved);
+        add(
+            "drive_rt",
+            Secret::new("rt-2".into()),
+            kc.as_ref(),
+            "used by: preset drive",
+            Some(&p),
+            || Ok(exec),
+        )
+        .await
+        .unwrap();
+        assert!(recorded(kc.as_ref(), &p, "rt-2"));
+        assert!(!recorded(kc.as_ref(), &p, "rt-1"));
+
+        let (_, exec, _, _dir) = setup(&[], ApprovalDecision::Denied);
+        add(
+            "drive_rt",
+            Secret::new("the agent's".into()),
+            kc.as_ref(),
+            "used by: preset drive",
+            Some(&p),
+            || Ok(exec),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(value(kc.as_ref(), "drive_rt").as_deref(), Some("rt-2"));
+        assert!(recorded(kc.as_ref(), &p, "rt-2"));
+        assert!(!recorded(kc.as_ref(), &p, "the agent's"));
+    }
+
+    /// An entry no preset in the config takes as its refresh token is
+    /// stored without a record.
+    #[tokio::test]
+    async fn other_entries_get_no_record() {
+        let kc: Arc<dyn KeychainStore> = Arc::new(InMemoryKeychain::new());
+        add(
+            "drive_rt",
+            Secret::new("rt-1".into()),
+            kc.as_ref(),
+            "not used by the config in /cfg",
+            None,
+            || -> Result<ActionExecutor> { unreachable!("a new entry is stored unasked") },
+        )
+        .await
+        .unwrap();
+        assert!(!recorded(kc.as_ref(), &drive(), "rt-1"));
+        assert!(kc.get("stamp/oauth2/drive_rt").unwrap().is_none());
     }
 
     /// Removing an entry that exists asks too; one that does not exist is

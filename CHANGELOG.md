@@ -2,6 +2,12 @@
 
 All notable changes to this project will be documented in this file. The format is loosely based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Security
+
+- **An OAuth2 rotation could overwrite another credential (Low; audit 2026-12, X11).** A refresh token's keychain entry was checked as exclusive to its preset only within one config. A preset in a config dir an agent wrote (`MCP_WARDEN_CONFIG_DIR`) could name a live entry — another preset's token or refresh token, a wrapped server's key — and after one approved call, whose prompt named the agent's token endpoint, that endpoint's "rotated" refresh token replaced the user's credential. The write outlived the call and skipped the ask `secret add` needs before replacing an entry. A rotated token is now written back only over a value stored as the refresh token of a preset with the same `token_url` and `client_id`: `secret add` records that (`stamp/oauth2/<entry>`, signed with the stamp key and bound to the value) when the config names the entry as a preset's refresh token, and each rotation moves the record to the new token. Otherwise the call fails before the API request and says to authorise again. **Behaviour change:** a refresh token stored before this release has no record. If your provider rotates refresh tokens, run `mcp-warden secret add <entry>` once with a current token (replacing it asks), or the first rotation fails its call; providers that do not rotate them, such as Google, need nothing. `mcp-warden doctor` lists such entries.
+
 ## [0.6.2]
 
 From the audit of 6 December 2026. Its theme: an agent that can run the CLI also chooses how it runs — in a terminal it holds, on a config dir of its own, as a server of its own — and several human decisions could be made by it. See threat model T12 and `docs/security/security-audit-2026-12-06.md`.

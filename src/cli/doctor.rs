@@ -740,8 +740,9 @@ fn class_end(s: &str) -> Option<usize> {
     None
 }
 
-/// Presets whose `preset grant` window has ended, and wrapped servers whose
-/// keys are missing from the keychain.
+/// Presets whose `preset grant` window has ended, wrapped servers whose
+/// keys are missing from the keychain, and OAuth2 refresh tokens a rotation
+/// would not replace.
 fn access_warnings(
     cfg: &Config,
     kc: &dyn KeychainStore,
@@ -785,6 +786,30 @@ fn access_warnings(
     // Telegram answers the prompts only once a human confirmed its settings
     // as they are now, in this config dir (X2 (b)).
     out.extend(mcp_warden_core::stamp::confirmed_telegram(cfg, kc, scope).1);
+    // A rotated refresh token replaces only a value stored as that preset's
+    // refresh token (X11); one stored before that was recorded, or written
+    // some other way, makes the first rotation fail the call.
+    for p in &cfg.preset {
+        let Some(entry) = p.refresh_token_entry() else {
+            continue;
+        };
+        let Ok(Some(token)) = kc.get(entry) else {
+            continue;
+        };
+        if !matches!(
+            mcp_warden_core::stamp::refresh_token_state(kc, p, &token),
+            Ok(mcp_warden_core::stamp::Confirmation::Confirmed)
+        ) {
+            out.push(format!(
+                "preset '{}': the refresh token in '{entry}' is not recorded as stored for this \
+                 preset (stored before mcp-warden kept that record, or for another token_url or \
+                 client_id), so a token the provider rotates is not stored and that call fails; \
+                 if the provider rotates refresh tokens, run `mcp-warden secret add {entry}` \
+                 with a current one",
+                p.name
+            ));
+        }
+    }
     for p in &cfg.preset {
         if crate::executor::policy::check_expiry(p, now).is_err() {
             out.push(format!(
@@ -868,6 +893,49 @@ mod tests {
         cfg.preset[0].approval = ApprovalPolicy::Auto;
         let w = access_warnings(&cfg, &kc, now, scope);
         assert!(w[0].contains("has not been confirmed"), "{w:?}");
+    }
+
+    /// Audit 2026-12, X11: a refresh token stored before mcp-warden
+    /// recorded what it was stored for (or written some other way) is not
+    /// replaced when the provider rotates it, so `doctor` says how to store
+    /// it.
+    #[test]
+    fn access_warnings_flag_an_unrecorded_refresh_token() {
+        use mcp_warden_core::keychain::memory::InMemoryKeychain;
+        use mcp_warden_core::secret::Secret;
+        let cfg: Config = toml::from_str(
+            r#"
+            [[preset]]
+            name = "drive"
+            type = "http"
+            description = "x"
+            base_url = "https://www.googleapis.com"
+            allowed_methods = ["GET"]
+            allowed_paths = ["/drive/v3/files"]
+            approval = "prompt"
+            [preset.auth]
+            type = "oauth2"
+            token_url = "https://oauth2.googleapis.com/token"
+            client_id = "app"
+            grant = "refresh_token"
+            refresh_token = "drive_rt"
+            "#,
+        )
+        .unwrap();
+        let kc = InMemoryKeychain::new();
+        kc.set("drive_rt", Secret::new("rt-1".into())).unwrap();
+        let w = access_warnings(&cfg, &kc, chrono::Utc::now(), None);
+        assert_eq!(w.len(), 1, "{w:?}");
+        assert!(w[0].contains("preset 'drive'"), "{w:?}");
+        assert!(w[0].contains("mcp-warden secret add drive_rt"), "{w:?}");
+
+        mcp_warden_core::stamp::record_refresh_token(
+            &kc,
+            &cfg.preset[0],
+            &Secret::new("rt-1".into()),
+        )
+        .unwrap();
+        assert!(access_warnings(&cfg, &kc, chrono::Utc::now(), None).is_empty());
     }
 
     /// Audit 2026-12, X2 (b): Telegram settings nobody confirmed in this

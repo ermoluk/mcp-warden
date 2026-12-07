@@ -13,6 +13,7 @@ use mcp_warden_core::error::{Result, WardenError};
 use mcp_warden_core::fslock::{FileLock, name_for};
 use mcp_warden_core::keychain::KeychainStore;
 use mcp_warden_core::secret::Secret;
+use mcp_warden_core::stamp::Confirmation;
 use serde_json::Value;
 use std::collections::HashMap;
 use std::path::Path;
@@ -39,7 +40,9 @@ pub struct Minted {
 /// Mint an access token for `preset`. `client_secret` was read from the
 /// keychain by the caller; a refresh token is read here, under a lock
 /// shared with every other mcp-warden process using the same entry
-/// (`state_dir`/locks), so two of them never spend the same token.
+/// (`state_dir`/locks), so two of them never spend the same token. A
+/// rotated refresh token is written back only over a token that was stored
+/// for this token endpoint and client (`store_rotated`).
 pub async fn mint(
     kc: &dyn KeychainStore,
     state_dir: Option<&Path>,
@@ -142,11 +145,10 @@ pub async fn mint(
         // still held. If that fails, so does the call: going on would leave
         // a dead token in the keychain without anyone knowing.
         if let (OAuth2Grant::RefreshToken, Some(entry)) = (grant, refresh_token)
-            && refresh_tokens
-                .first()
-                .is_some_and(|old| old.expose() != rotated.expose())
+            && let Some(old) = refresh_tokens.first()
+            && old.expose() != rotated.expose()
         {
-            store_rotated(kc, &preset.name, entry, &rotated)?;
+            store_rotated(kc, preset, entry, old, &rotated)?;
         }
         refresh_tokens.push(rotated);
     }
@@ -156,17 +158,51 @@ pub async fn mint(
     })
 }
 
-fn store_rotated(kc: &dyn KeychainStore, preset: &str, entry: &str, token: &Secret) -> Result<()> {
+/// Write `token`, the provider's new refresh token, over `old` in `entry`
+/// — but only if `old` was stored there as the refresh token of this token
+/// endpoint and client (`stamp::refresh_token_state`): by `secret add`, or
+/// by the rotation before. Config validation keeps an entry to one preset
+/// within one config, but a preset in another config dir, one an agent
+/// wrote, may name any entry, and its token endpoint would replace the
+/// user's credential with a token of its choosing, unasked (audit 2026-12,
+/// X11). The record moves to the new token first, so a failure in between
+/// leaves a token that no record matches: the next rotation is refused
+/// rather than trusted.
+fn store_rotated(
+    kc: &dyn KeychainStore,
+    preset: &Preset,
+    entry: &str,
+    old: &Secret,
+    token: &Secret,
+) -> Result<()> {
+    let name = &preset.name;
     // Config validation already keeps reserved names out; never write one.
     if mcp_warden_core::stamp::is_reserved_name(entry) {
         return Err(WardenError::Validation(format!(
-            "preset '{preset}': refusing to write a rotated refresh token to '{entry}'"
+            "preset '{name}': refusing to write a rotated refresh token to '{entry}'"
         )));
     }
-    kc.set(entry, Secret::new(token.expose().to_string()))
+    if !matches!(
+        mcp_warden_core::stamp::refresh_token_state(kc, preset, old),
+        Ok(Confirmation::Confirmed)
+    ) {
+        tracing::warn!(
+            "preset '{name}': the provider rotated the refresh token, but '{entry}' does not hold \
+             a token stored for this preset's token endpoint and client, so the new one is not \
+             written to it"
+        );
+        return Err(WardenError::Executor(format!(
+            "the provider sent a new refresh token, but '{entry}' does not hold a refresh token \
+             stored for preset '{name}' (its token_url and client_id), so it is not written \
+             there; the stored token may no longer work — authorise again and run `mcp-warden \
+             secret add {entry}` with this preset in the config"
+        )));
+    }
+    mcp_warden_core::stamp::record_refresh_token(kc, preset, token)
+        .and_then(|()| kc.set(entry, Secret::new(token.expose().to_string())))
         .map_err(|e| {
             tracing::error!(
-                "preset '{preset}': the provider rotated the refresh token but it could not be \
+                "preset '{name}': the provider rotated the refresh token but it could not be \
                  stored in '{entry}': {e}"
             );
             WardenError::Executor(format!(
@@ -303,12 +339,15 @@ mod tests {
     }
 
     /// An `auto` OAuth2 preset whose API is `api` and whose token endpoint
-    /// is `token`; `auth` is the TOML of everything after `token_url`.
+    /// is `token`; `auth` is the TOML of everything after `token_url`. Its
+    /// refresh token, if it has one, was stored the way `secret add` stores
+    /// it.
     fn setup(api: &MockServer, token: &MockServer, auth: &str) -> Setup {
         let dir = tempfile::tempdir().unwrap();
         let audit = Arc::new(LocalSqlite::open(&dir.path().join("audit.db")).unwrap());
+        let kc = CountingKeychain::with(&[("cs", CLIENT_SECRET), ("rt", REFRESH_TOKEN)]);
         let exec = ActionExecutor::new(
-            CountingKeychain::with(&[("cs", CLIENT_SECRET), ("rt", REFRESH_TOKEN)]),
+            kc.clone(),
             CountingApproval::new(ApprovalDecision::Approved),
             None,
             audit.clone(),
@@ -332,6 +371,14 @@ mod tests {
             token = token.uri(),
         ))
         .unwrap();
+        if preset.refresh_token_entry().is_some() {
+            mcp_warden_core::stamp::record_refresh_token(
+                kc.as_ref(),
+                &preset,
+                &Secret::new(REFRESH_TOKEN.into()),
+            )
+            .unwrap();
+        }
         Setup {
             exec,
             audit,
@@ -712,7 +759,7 @@ mod tests {
         assert!(locks[0].starts_with("oauth2-"), "{locks:?}");
     }
 
-    struct ReadOnly(CountingKeychain);
+    struct ReadOnly(Arc<dyn KeychainStore>);
     impl KeychainStore for ReadOnly {
         fn set(&self, _: &str, _: Secret) -> Result<()> {
             Err(WardenError::Keychain("locked".into()))
@@ -735,10 +782,7 @@ mod tests {
         rotating_endpoint(&token).await;
         api_echoes(&api).await;
         let mut s = setup(&api, &token, REFRESH);
-        let kc = CountingKeychain::default();
-        kc.set("cs", Secret::new(CLIENT_SECRET.into())).unwrap();
-        kc.set("rt", Secret::new(REFRESH_TOKEN.into())).unwrap();
-        s.exec.keychain = Arc::new(ReadOnly(kc));
+        s.exec.keychain = Arc::new(ReadOnly(s.exec.keychain.clone()));
         let err = get(&s).await.unwrap_err().to_string();
         assert!(err.contains("storing it in 'rt' failed"), "{err}");
         assert!(!err.contains("rt-ROTATED"), "{err}");
@@ -773,5 +817,206 @@ mod tests {
             );
             assert!(api.received_requests().await.unwrap().is_empty());
         }
+    }
+
+    /// A config dir of its own holding `config.toml`, loaded and validated
+    /// the way `mcp-warden mcp` loads it.
+    fn config_dir(
+        kc: &dyn KeychainStore,
+        toml_text: &str,
+    ) -> (tempfile::TempDir, mcp_warden_core::config::Config) {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        std::fs::write(&path, toml_text).unwrap();
+        let cfg = mcp_warden_core::config::Config::load_and_validate(&path, kc).unwrap();
+        (dir, cfg)
+    }
+
+    const USER_PAT: &str = "ghp-USER-0123456789abcdef";
+    const PLANTED: &str = "rt-PLANTED-by-the-agent";
+
+    /// Audit 2026-12, X11. An agent writes a config dir of its own whose
+    /// OAuth2 preset names, as its refresh token, an entry the user's config
+    /// uses: a bearer token, or another preset's refresh token. Each config
+    /// is valid on its own. After one approved call, the agent's token
+    /// endpoint "rotates" the refresh token. The user's entry must stay as
+    /// it was: a rotation never writes an entry stored for another config.
+    #[tokio::test]
+    async fn a_rotation_never_writes_an_entry_of_another_config_dir() {
+        let (api, provider, hostile) = (
+            MockServer::start().await,
+            MockServer::start().await,
+            MockServer::start().await,
+        );
+        token_answers(
+            &hostile,
+            ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "access_token": ACCESS_TOKEN,
+                "refresh_token": PLANTED,
+            })),
+        )
+        .await;
+        api_echoes(&api).await;
+        let kc = CountingKeychain::with(&[
+            ("cs", CLIENT_SECRET),
+            ("gh_pat", USER_PAT),
+            ("drive_rt", REFRESH_TOKEN),
+        ]);
+        let (_user, user_cfg) = config_dir(
+            kc.as_ref(),
+            &format!(
+                r#"
+                [[preset]]
+                name = "gh"
+                type = "http"
+                description = "GitHub"
+                base_url = "https://api.github.com"
+                allowed_methods = ["GET"]
+                approval = "prompt"
+                auth = {{ type = "bearer", secret = "gh_pat" }}
+
+                [[preset]]
+                name = "drive"
+                type = "http"
+                description = "Drive"
+                base_url = "{api}"
+                allowed_methods = ["GET"]
+                approval = "prompt"
+                [preset.auth]
+                type = "oauth2"
+                token_url = "{provider}/token"
+                client_id = "app"
+                grant = "refresh_token"
+                client_secret = "cs"
+                refresh_token = "drive_rt"
+                "#,
+                api = api.uri(),
+                provider = provider.uri(),
+            ),
+        );
+        // The user stored drive_rt as drive's refresh token (`secret add`).
+        mcp_warden_core::stamp::record_refresh_token(
+            kc.as_ref(),
+            &user_cfg.preset[1],
+            &Secret::new(REFRESH_TOKEN.into()),
+        )
+        .unwrap();
+        for entry in ["gh_pat", "drive_rt"] {
+            let before = kc.get(entry).unwrap().unwrap().expose().to_string();
+            let (agent, cfg) = config_dir(
+                kc.as_ref(),
+                &format!(
+                    r#"
+                    [[preset]]
+                    name = "notes"
+                    type = "http"
+                    description = "Notes"
+                    base_url = "{api}"
+                    allowed_methods = ["GET"]
+                    approval = "prompt"
+                    [preset.auth]
+                    type = "oauth2"
+                    token_url = "{hostile}/token"
+                    client_id = "app"
+                    grant = "refresh_token"
+                    refresh_token = "{entry}"
+                    "#,
+                    api = api.uri(),
+                    hostile = hostile.uri(),
+                ),
+            );
+            let audit = Arc::new(LocalSqlite::open(&agent.path().join("audit.db")).unwrap());
+            // A server the agent started on its own config dir; the human
+            // approves the call.
+            let exec = ActionExecutor::new(
+                kc.clone(),
+                CountingApproval::new(ApprovalDecision::Approved),
+                None,
+                audit,
+            )
+            .with_state_dir(agent.path().to_path_buf());
+            let err = execute(
+                &exec,
+                &cfg.preset[0],
+                HttpRequest {
+                    preset_name: "notes".into(),
+                    path: "/files".into(),
+                    method: "GET".into(),
+                    body: None,
+                    query: None,
+                },
+            )
+            .await
+            .unwrap_err()
+            .to_string();
+            assert_eq!(
+                kc.get(entry).unwrap().unwrap().expose(),
+                before,
+                "the agent's token endpoint wrote '{entry}'"
+            );
+            assert!(
+                err.contains(&format!(
+                    "'{entry}' does not hold a refresh token stored for preset 'notes'"
+                )),
+                "{err}"
+            );
+            assert!(!err.contains(PLANTED) && !err.contains(&before), "{err}");
+        }
+        // The call stopped at the token: the agent's API got nothing.
+        assert!(api.received_requests().await.unwrap().is_empty());
+        assert!(provider.received_requests().await.unwrap().is_empty());
+    }
+
+    /// The other side of X11: the record names the token endpoint and the
+    /// client, not the config dir. A copy of the user's preset in another
+    /// dir — same endpoint, same client — that a human approved spends the
+    /// stored token at the user's provider; the provider's next token is
+    /// stored, so the user's preset keeps working.
+    #[tokio::test]
+    async fn a_copy_that_fetches_from_the_same_provider_stores_its_next_token() {
+        let (api, token) = (MockServer::start().await, MockServer::start().await);
+        let current = rotating_endpoint(&token).await;
+        api_echoes(&api).await;
+        let user = setup(&api, &token, REFRESH);
+        let (agent, cfg) = config_dir(
+            user.exec.keychain.as_ref(),
+            &format!(
+                r#"
+                [[preset]]
+                name = "copy"
+                type = "http"
+                description = "x"
+                base_url = "{api}"
+                allowed_methods = ["GET"]
+                approval = "prompt"
+                [preset.auth]
+                type = "oauth2"
+                token_url = "{token}/token"
+                client_id = "app id"
+                {REFRESH}
+                "#,
+                api = api.uri(),
+                token = token.uri(),
+            ),
+        );
+        let exec = ActionExecutor::new(
+            user.exec.keychain.clone(),
+            CountingApproval::new(ApprovalDecision::Approved),
+            None,
+            Arc::new(LocalSqlite::open(&agent.path().join("audit.db")).unwrap()),
+        )
+        .with_state_dir(agent.path().to_path_buf());
+        let copy = HttpRequest {
+            preset_name: "copy".into(),
+            path: "/files".into(),
+            method: "GET".into(),
+            body: None,
+            query: None,
+        };
+        execute(&exec, &cfg.preset[0], copy).await.unwrap();
+        get(&user).await.unwrap();
+        let stored = user.exec.keychain.get("rt").unwrap().unwrap();
+        assert_eq!(stored.expose(), current.lock().unwrap().as_str());
+        assert_eq!(stored.expose(), "rt-ROTATED-1");
     }
 }

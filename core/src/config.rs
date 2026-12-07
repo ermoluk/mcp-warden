@@ -221,6 +221,20 @@ impl Preset {
         }
     }
 
+    /// The keychain entry of an OAuth2 refresh token (grant =
+    /// "refresh_token"): the one entry a call writes, when the provider
+    /// rotates the token (`stamp::record_refresh_token` says where).
+    pub fn refresh_token_entry(&self) -> Option<&str> {
+        match &self.auth {
+            Some(Auth::Oauth2 {
+                grant: OAuth2Grant::RefreshToken,
+                refresh_token,
+                ..
+            }) => refresh_token.as_deref(),
+            _ => None,
+        }
+    }
+
     /// Whether a call through this preset could run without a prompt: the
     /// preset's policy, or any named command's, is `auto`. Each counts only
     /// once a human confirmed the preset (`stamp::demote_unconfirmed_auto`).
