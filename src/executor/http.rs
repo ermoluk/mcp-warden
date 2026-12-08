@@ -462,6 +462,7 @@ mod tests {
             user: None,
             port: None,
             secret: None,
+            command_filter: Default::default(),
             allowed_commands: vec![],
             timeout_seconds: None,
             known_hosts: None,

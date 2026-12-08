@@ -53,6 +53,9 @@ pub struct PresetSummary {
     /// SSH: the named commands `ssh_run` runs. Absent: none.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub commands: Vec<CommandSummary>,
+    /// SSH: `strict` or `passthrough` for commands sent to `ssh_exec`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub command_filter: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, rmcp::schemars::JsonSchema)]
@@ -148,8 +151,8 @@ impl WardenServer {
     /// List available mcp-warden presets — named, scoped actions you may
     /// invoke. Returns name, description, type
     /// (http|ssh|postgres|mysql|redis), and approval policy
-    /// (auto|prompt|deny); for SSH presets, also their named commands with
-    /// what each parameter accepts. Read-only; never returns secret values.
+    /// (auto|prompt|deny); for SSH presets, also command_filter
+    /// (strict|passthrough) and their named commands with what each parameter accepts. Read-only; never returns secret values.
     /// Use `proxy_http` for HTTP actions, `ssh_run` for named commands, and
     /// `get_secret_for_env` only as a last resort when a child process must
     /// read a secret from its environment.
@@ -170,6 +173,8 @@ impl WardenServer {
             .filter(|p| p.expires_at.is_none_or(|at| at > now))
             .map(|p| PresetSummary {
                 commands: command_summaries(&p),
+                command_filter: (p.preset_type == PresetType::Ssh)
+                    .then(|| p.command_filter.as_str().to_string()),
                 name: p.name,
                 description: p.description,
                 kind: match p.preset_type {
@@ -266,6 +271,7 @@ impl WardenServer {
             user: None,
             port: None,
             secret: None,
+            command_filter: Default::default(),
             allowed_commands: vec![],
             timeout_seconds: None,
             known_hosts: None,
@@ -359,17 +365,18 @@ impl WardenServer {
         Ok(Json(GetSecretForEnvResponse { value }))
     }
 
-    /// Run a shell command on the preset's SSH host. The command must
-    /// match one of the preset's `allowed_commands` regexes (anchored
-    /// ^...$). Words are separated by single spaces and may contain only
-    /// letters, digits and `- _ . / : = @ , + %`; quotes, `$`, backticks,
-    /// globs, redirections and other shell syntax are refused. Returns
-    /// stdout, stderr, and exit_code. Key-based auth only; host key is
-    /// verified against the user's known_hosts file.
-    /// Sensitive presets trigger the approval prompt. If the user
-    /// previously approved a time-boxed window for this preset+action,
-    /// the call proceeds without a new prompt and is recorded as
-    /// 'windowed' in the audit log. Every call is recorded to the audit log.
+    /// Run a shell command on the preset's SSH host. With command_filter=strict
+    /// (the default), the command must match one of the preset's allowed_commands
+    /// regexes (anchored ^...$). Words are separated by single spaces and may contain
+    /// only letters, digits and `- _ . / : = @ , + %`; other shell syntax is refused.
+    /// With command_filter=passthrough, the command is sent unchanged, including
+    /// shell syntax, and allowed_commands is ignored. The preset selects this mode;
+    /// you cannot change it in a tool call. Returns stdout, stderr, and exit_code.
+    /// Key-based auth only; host key is verified against the user's known_hosts file.
+    /// The preset's approval policy applies in either mode. If the user previously
+    /// approved a time-boxed window for this preset+action, the call proceeds without
+    /// a new prompt and is recorded as 'windowed' in the audit log. Every call is
+    /// recorded to the audit log.
     #[tool]
     pub async fn ssh_exec(
         &self,
@@ -805,6 +812,67 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn passthrough_is_visible_in_preset_discovery() {
+        let (mut server, _audit, _dir) = server_without_presets();
+        let cfg: mcp_warden_core::config::Config =
+            toml::from_str(include_str!("../../tests/fixtures/ssh_preset.toml")).unwrap();
+        let mut value = serde_json::to_value(&cfg.preset[0]).unwrap();
+        value["command_filter"] = "passthrough".into();
+        let preset: Preset = serde_json::from_value(value).unwrap();
+        server.presets = Arc::new(mcp_warden_core::presets::frozen::FrozenSource::new(vec![
+            preset,
+        ]));
+        let response = server.list_presets().await.unwrap();
+        let value = serde_json::to_value(&response.0).unwrap();
+        assert_eq!(value["presets"][0]["command_filter"], "passthrough");
+    }
+
+    #[tokio::test]
+    async fn passthrough_does_not_bypass_lock_or_expiry() {
+        for locked in [false, true] {
+            let (mut server, audit, dir) = server_without_presets();
+            let cfg: mcp_warden_core::config::Config =
+                toml::from_str(include_str!("../../tests/fixtures/ssh_preset.toml")).unwrap();
+            let mut value = serde_json::to_value(&cfg.preset[0]).unwrap();
+            value["command_filter"] = "passthrough".into();
+            let mut preset: Preset = serde_json::from_value(value).unwrap();
+            if locked {
+                let path = dir.path().join("lock");
+                std::fs::write(&path, "").unwrap();
+                server.executor = Arc::new(
+                    ActionExecutor::new(
+                        server.executor.keychain.clone(),
+                        server.executor.approval.clone(),
+                        None,
+                        audit.clone(),
+                    )
+                    .with_lock(vec![path]),
+                );
+            } else {
+                preset.expires_at = Some(chrono::Utc::now() - chrono::Duration::seconds(1));
+            }
+            let name = preset.name.clone();
+            server.presets = Arc::new(mcp_warden_core::presets::frozen::FrozenSource::new(vec![
+                preset,
+            ]));
+            let error = server
+                .ssh_exec(Parameters(SshExecArgs {
+                    preset_name: name,
+                    command: "echo one | cat".into(),
+                }))
+                .await
+                .err()
+                .expect("lock or expiry must refuse the command");
+            let reason = if locked { "locked" } else { "expired" };
+            assert!(error.to_string().contains(reason), "{error}");
+            assert_eq!(
+                audit.recent(1).unwrap()[0].decision,
+                Some(AuditDecision::Refused)
+            );
+        }
+    }
+
+    #[tokio::test]
     async fn calls_to_unknown_presets_are_audited_as_refused() {
         let (server, audit, _dir) = server_without_presets();
 
@@ -1064,6 +1132,7 @@ mod tests {
         };
 
         let preset = serde_json::to_value(PresetSummary {
+            command_filter: None,
             name: "gh".into(),
             description: "x".into(),
             kind: "http".into(),

@@ -89,14 +89,20 @@ abstraction is the product.
    bodies that could echo it. Sanitise.
 2. **Secrets never appear in tool descriptions or error messages** returned
    to the agent.
-3. **Allow-lists are enforced before credential injection**, not after.
+3. **Configured request policy is enforced before credential injection**,
+   not after. Allow-lists apply except to `ssh_exec` on an SSH preset that
+   explicitly sets `command_filter = "passthrough"` (invariant 5).
    Validation failure → return an error to the agent, never invoke the
    upstream service.
 4. **Default approval policy is `prompt`**. `auto` must be set explicitly
    per preset, with a CLI confirmation flag (`--confirm-auto`).
-5. **SSH commands** (Phase 2): validate against the preset's regex
-   allow-list. Use `russh`'s exec channel with the matched command — never
-   `sh -c`. Strict char-class allow-list per arg, not `shell_escape`.
+5. **SSH commands**: `command_filter = "strict"` (the default) validates
+   `ssh_exec` with the per-word character checks and regex allow-list.
+   Explicit `command_filter = "passthrough"` skips both checks and sends the
+   original string, leaving command restrictions to the remote account.
+   Existing approval, audit, lock, expiry, host-key checks and resource limits
+   apply in either mode. Use `russh`'s exec channel; never add a `sh -c`
+   wrapper. Named commands (`ssh_run`) retain their typed checks in both modes.
 6. **HTTP**: validate `path` against `allowed_paths`, `method` against
    `allowed_methods`. Body is JSON; refuse non-JSON bodies in MVP. Use the
    `url` crate for parsing — never substring-match.
@@ -202,7 +208,7 @@ The first release of `mcp-warden mcp` ships the following MCP tools:
   base URL / method / path.
 - `get_secret_for_env` — reveal a single secret to the agent on explicit
   approval (escape hatch for legacy CLI tools that read from env).
-- `ssh_exec` — run a regex-allow-listed command on a host whose key is
+- `ssh_exec` — run a strict-filtered or explicitly passthrough command on a host whose key is
   pinned in `~/.ssh/known_hosts`.
 - `ssh_run` — run one of an SSH preset's named commands (fixed template,
   typed parameters); with `expose_as_tools` also one tool per command.

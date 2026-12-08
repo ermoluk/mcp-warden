@@ -82,7 +82,7 @@ impl<'a> Request<'a> {
 }
 
 /// Check a request against the input limits, the preset's kind and its
-/// allow-lists, in that order. Runs before any credential is touched
+/// request rules (including the SSH command filter), in that order. Runs before any credential is touched
 /// (invariant 3).
 pub fn check_request(preset: &Preset, req: &Request) -> Result<()> {
     super::limits::check(req)?;

@@ -610,6 +610,44 @@ mod tests {
     }
 
     #[test]
+    fn passthrough_invalidates_a_previously_confirmed_auto_preset() {
+        let kc = InMemoryKeychain::new();
+        let (_dir, scope) = dir();
+        let strict: Preset = toml::from_str(
+            r#"
+            name = "shell"
+            type = "ssh"
+            description = ""
+            approval = "auto"
+            host = "dev.example.com"
+            user = "developer"
+            secret = "key"
+            allowed_commands = ["uptime"]
+        "#,
+        )
+        .unwrap();
+        record(
+            &kc,
+            &preset_stamp_name(&strict.name),
+            &preset_fingerprint(&strict),
+            &scope,
+        )
+        .unwrap();
+        let mut value = serde_json::to_value(&strict).unwrap();
+        value["command_filter"] = "strict".into();
+        let explicit_strict: Preset = serde_json::from_value(value.clone()).unwrap();
+        assert_eq!(
+            preset_fingerprint(&explicit_strict),
+            preset_fingerprint(&strict)
+        );
+        value["command_filter"] = "passthrough".into();
+        let mut presets = vec![serde_json::from_value::<Preset>(value).unwrap()];
+        let warnings = demote_unconfirmed_auto(&mut presets, &kc, Some(&scope));
+        assert_eq!(presets[0].approval, ApprovalPolicy::Prompt);
+        assert_eq!(warnings.len(), 1);
+    }
+
+    #[test]
     fn the_fingerprint_is_stable_and_covers_every_field() {
         let base = preset_fingerprint(&preset(""));
         assert_eq!(base, preset_fingerprint(&preset("")));

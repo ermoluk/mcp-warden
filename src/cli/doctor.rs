@@ -612,6 +612,13 @@ pub(crate) fn query_warnings(p: &Preset) -> Vec<String> {
 /// heuristic: it looks only at what directly follows a space, not inside
 /// groups such as ` (a|[a-z-]+)`.
 pub(crate) fn pattern_warnings(p: &Preset) -> Vec<String> {
+    if p.preset_type == PresetType::Ssh && !p.command_filter.is_strict() {
+        return vec![format!(
+            "preset '{}': command_filter=passthrough allows any shell command; \
+             shell-syntax filtering and allowed_commands are disabled",
+            p.name
+        )];
+    }
     p.allowed_commands
         .iter()
         .filter_map(|pattern| {
@@ -984,6 +991,20 @@ mod tests {
         .unwrap();
         p.allowed_commands = patterns.iter().map(|s| s.to_string()).collect();
         p
+    }
+
+    #[test]
+    fn passthrough_diagnostics_describe_the_effective_mode() {
+        let mut value = serde_json::to_value(ssh_with(&["git pull.*"])).unwrap();
+        value["command_filter"] = "passthrough".into();
+        let preset: Preset = serde_json::from_value(value).unwrap();
+        let warnings = pattern_warnings(&preset);
+        assert_eq!(warnings.len(), 1);
+        assert!(warnings[0].contains("passthrough"), "{warnings:?}");
+        assert!(
+            !warnings[0].contains("git pull.*"),
+            "unused pattern diagnosed: {warnings:?}"
+        );
     }
 
     #[test]
