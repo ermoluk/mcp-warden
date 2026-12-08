@@ -1,5 +1,5 @@
-//! The shell-syntax check every SSH command passes, whatever a preset's
-//! patterns allow (invariant 5). It lives in core so config validation can
+//! The shell-syntax check for strict `ssh_exec` and named SSH commands,
+//! whatever a preset's patterns allow (invariant 5). It lives in core so config validation can
 //! check the literal words of a named command's template at startup.
 
 use crate::error::{Result, WardenError};

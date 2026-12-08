@@ -21,9 +21,13 @@ pub struct SshExecResponse {
     pub notice: Option<String>,
 }
 
-/// Validate the agent-supplied command against the preset's anchored regex
-/// allow-list. Runs BEFORE any credential is touched (spec §9.3).
+/// Apply the preset's command filter. Strict mode checks shell syntax and
+/// anchored regexes; passthrough leaves command content to the SSH server.
+/// Runs BEFORE any credential is touched (spec §9.3).
 pub fn validate_command(preset: &Preset, command: &str) -> Result<()> {
+    if !preset.command_filter.is_strict() {
+        return Ok(());
+    }
     if preset.allowed_commands.is_empty() {
         return Err(WardenError::Validation(format!(
             "preset '{}': no allowed_commands — refusing to dispatch",
@@ -276,6 +280,7 @@ mod tests {
             user: Some("u".into()),
             port: Some(22),
             secret: Some("k".into()),
+            command_filter: Default::default(),
             allowed_commands: vec![
                 "^docker compose (pull|up -d|ps)$".into(),
                 "^git pull$".into(),
@@ -341,6 +346,126 @@ mod tests {
         assert_eq!(out.stdout, "ran: git pull\n");
         assert_eq!(out.exit_code, Some(0));
         assert_eq!(*server.commands.lock().unwrap(), ["git pull"]);
+    }
+
+    fn passthrough(preset: Preset) -> Preset {
+        let mut value = serde_json::to_value(preset).unwrap();
+        value["command_filter"] = "passthrough".into();
+        serde_json::from_value(value).unwrap()
+    }
+
+    #[test]
+    fn passthrough_accepts_shell_syntax_without_an_allow_list() {
+        let mut preset = passthrough(p());
+        preset.allowed_commands.clear();
+        for command in [
+            "cd /srv/app && docker compose ps | grep app",
+            "printf '%s\\n' \"hello world\" > /tmp/message",
+            "echo $(date) `whoami` *.log ~",
+            "LANG=C echo 你好\necho done",
+            " echo  spaced ",
+        ] {
+            validate_command(&preset, command).unwrap();
+        }
+    }
+
+    #[test]
+    fn passthrough_ignores_a_configured_allow_list() {
+        let mut preset = passthrough(p());
+        preset.allowed_commands = vec!["[old invalid pattern".into()];
+        validate_command(&preset, "echo unrestricted").unwrap();
+    }
+
+    #[tokio::test]
+    async fn passthrough_sends_the_original_command_to_the_ssh_server() {
+        let server = TestSshServer::start(Behaviour::Echo).await;
+        let (exec, preset, _dir) = against(&server, 10);
+        let mut preset = passthrough(preset);
+        preset.allowed_commands.clear();
+        let command = "cd /srv/app && printf '%s\\n' \"你好 $(date)\" | cat\necho  done";
+        let out = run(&exec, &preset, command.into()).await.unwrap();
+        assert_eq!(out.stdout, format!("ran: {command}\n"));
+        assert_eq!(out.exit_code, Some(0));
+        assert_eq!(*server.commands.lock().unwrap(), [command]);
+        let events = exec.audit.recent(1).unwrap();
+        assert_eq!(events[0].action, "ssh_exec");
+        assert_eq!(
+            events[0].decision,
+            Some(mcp_warden_core::audit::AuditDecision::Auto)
+        );
+        assert!(matches!(
+            events[0].outcome,
+            Some(mcp_warden_core::audit::AuditOutcome::Ok { .. })
+        ));
+    }
+
+    #[tokio::test]
+    async fn passthrough_still_honours_approval_denial() {
+        let server = TestSshServer::start(Behaviour::Echo).await;
+        let (exec, approval, preset, _dir) = named_against(&server, ApprovalDecision::Denied);
+        let error = run(&exec, &passthrough(preset), "echo one | cat".into())
+            .await
+            .unwrap_err();
+        assert!(matches!(error, WardenError::ApprovalDenied));
+        assert_eq!(approval.calls(), 1);
+        assert!(server.commands.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn passthrough_multiline_commands_are_visible_in_the_prompt() {
+        let server = TestSshServer::start(Behaviour::Echo).await;
+        let (exec, approval, preset, _dir) = named_against(&server, ApprovalDecision::Denied);
+        let command = "echo one\necho two";
+        let error = run(&exec, &passthrough(preset), command.into())
+            .await
+            .unwrap_err();
+        assert!(matches!(error, WardenError::ApprovalDenied));
+        assert_eq!(
+            approval.shown.lock().unwrap()[0].summary,
+            "ssh 127.0.0.1 -- \"echo one\\necho two\""
+        );
+    }
+
+    #[tokio::test]
+    async fn passthrough_still_limits_command_size() {
+        let server = TestSshServer::start(Behaviour::Echo).await;
+        let (exec, preset, _dir) = against(&server, 10);
+        let command = "x".repeat(crate::executor::limits::MAX_SSH_COMMAND_BYTES + 1);
+        let error = run(&exec, &passthrough(preset), command).await.unwrap_err();
+        assert!(error.to_string().contains("ssh_exec command"), "{error}");
+        assert!(error.to_string().contains("limit"), "{error}");
+        assert!(server.commands.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn passthrough_still_verifies_the_host_key() {
+        let server = TestSshServer::start(Behaviour::Echo).await;
+        let (exec, preset, _dir) = against(&server, 10);
+        std::fs::write(&server.known_hosts, "").unwrap();
+        assert!(
+            run(&exec, &passthrough(preset), "echo one | cat".into())
+                .await
+                .is_err()
+        );
+        assert!(server.commands.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn passthrough_does_not_relax_named_command_parameters() {
+        let server = TestSshServer::start(Behaviour::Echo).await;
+        let (exec, approval, preset, _dir) = named_against(&server, ApprovalDecision::Approved);
+        assert!(
+            run_named(
+                &exec,
+                &passthrough(preset),
+                "trash_file",
+                &params(serde_json::json!({"path": "/srv/app/uploads/a.png;id"})),
+            )
+            .await
+            .is_err()
+        );
+        assert_eq!(approval.calls(), 0);
+        assert!(server.commands.lock().unwrap().is_empty());
     }
 
     /// OpenSSH 8.8 and later refuse `ssh-rsa` (SHA-1) signatures, so an RSA
@@ -536,6 +661,33 @@ mod tests {
             "{:?}",
             out.notice
         );
+    }
+
+    #[tokio::test]
+    async fn passthrough_still_limits_output() {
+        let server = TestSshServer::start(Behaviour::Flood).await;
+        let (exec, mut preset, _dir) = against(&server, 2);
+        preset.max_output_bytes = Some(4096);
+        let out = run(&exec, &passthrough(preset), "yes | cat".into())
+            .await
+            .unwrap();
+        assert_eq!(out.stdout.len(), 4096);
+        assert!(out.stderr.len() <= 4096);
+        assert!(out.notice.as_deref().unwrap().contains("4096 bytes"));
+    }
+
+    #[tokio::test]
+    async fn passthrough_still_applies_the_connection_timeout() {
+        let server = TestSshServer::start(Behaviour::HangAfterAuth).await;
+        let (exec, preset, _dir) = against(&server, 1);
+        let error = tokio::time::timeout(
+            Duration::from_secs(10),
+            run(&exec, &passthrough(preset), "echo one | cat".into()),
+        )
+        .await
+        .expect("ssh_exec hung past its own timeout")
+        .unwrap_err();
+        assert!(error.to_string().contains("timeout"), "{error}");
     }
 
     /// The command timeout covers the whole call, not only reading the

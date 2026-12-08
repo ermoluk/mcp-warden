@@ -160,7 +160,7 @@ mcp-warden run github               # what the rewired entry runs: the server, w
 
 - **`list_presets`** — read-only catalogue of available actions.
 - **`proxy_http`** — execute an HTTP request through a preset; allow-list validation runs before credential injection.
-- **`ssh_exec`** *(v0.2.0)* — run a shell command on an SSH host; command must match preset's anchored regex allow-list; key-based auth + host-key verification.
+- **`ssh_exec`** *(v0.2.0)* — run a shell command on an SSH host; strict command filtering by default, or opt-in shell passthrough per preset; key-based auth + host-key verification.
 - **`ssh_run`** *(v0.6.0)* — run one of an SSH preset's named commands: the command line is fixed in the preset, the agent supplies typed values (int, enum, string or path), checked before any credential is read. Optionally each command is also its own tool (`expose_as_tools`).
 - **`sftp_transfer`** *(v0.2.0)* — get/put a file over SFTP; remote path matches preset's `sftp_allowed_paths`, local path under `$HOME` or `/tmp`.
 - **`db_query`** *(v0.2.0)* — run a NAMED QUERY against PostgreSQL / MySQL / Redis. SQL/command is fixed at preset definition; agent supplies only `query_name` + positional params.
@@ -231,7 +231,7 @@ Compared with Keyward 0.1.1, Wundervault MCP server 2.1.0 and Janee 0.16.0, from
 - Audit log is append-only — the trait surface itself contains no `delete` / `clear` method.
 - `mcp-warden lock` stops every running server at its next call; a server that has seen the lock stays locked until it restarts, and `unlock` needs a human to approve it. The lock is also written to your account's own config dir, found from the OS account rather than `HOME` / `XDG_CONFIG_HOME`, and every server honours it — so a server an agent starts on a config dir of its own (`MCP_WARDEN_CONFIG_DIR`) is stopped too.
 - Presets can cap and trim what `proxy_http` hands the agent (`max_response_bytes`, `response_fields`); a credential the upstream echoes back is always scrubbed.
-- `ssh_exec` refuses shell syntax whatever the preset's patterns allow, because sshd runs every command through the remote login shell. For a second allow-list on the server — a dedicated account, `command=` / `ForceCommand` and a gate script — see [`docs/ssh-hardening.md`](docs/ssh-hardening.md).
+- `ssh_exec` defaults to `command_filter = "strict"`: shell syntax is refused whatever the preset's patterns allow, because sshd runs the command through the remote login shell. Set `command_filter = "passthrough"` (CLI: `preset add … --command-filter passthrough`) to send shell commands unchanged and ignore `allowed_commands`, for example when the server already enforces its own shell restrictions. Approval, audit, the kill switch, host-key verification and resource limits still apply; `ssh_run` keeps its typed checks. See the [passthrough example](docs/presets-cookbook.md#ssh--shell-passthrough) and [server-side restrictions](docs/ssh-hardening.md).
 - Wrapped servers (`mcp-warden run`) only get keys stored for them (`server/<name>/<VAR>`), never a preset's secret. Their command is fixed in the config and found in the entry's own `path`, not the caller's `PATH`; they start with a cleared environment, and the program is part of what you confirm. The key is still visible to the process it is handed to.
 - Stdout is the MCP protocol channel; all logs go to stderr.
 

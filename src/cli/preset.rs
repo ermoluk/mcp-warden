@@ -1,6 +1,8 @@
 use crate::executor::policy::{Request, Verdict, simulate};
 use clap::{Args, Subcommand};
-use mcp_warden_core::config::{ApprovalPolicy, Auth, Config, NamedQuery, Preset, PresetType};
+use mcp_warden_core::config::{
+    ApprovalPolicy, Auth, CommandFilter, Config, NamedQuery, Preset, PresetType,
+};
 use mcp_warden_core::error::{Result, WardenError};
 use mcp_warden_core::keychain::KeychainStore;
 use std::collections::BTreeMap;
@@ -141,6 +143,10 @@ pub struct AddArgs {
     // SSH-only
     #[arg(long, value_delimiter = ',')]
     pub allowed_commands: Vec<String>,
+    /// SSH: strict checks shell syntax and allowed_commands; passthrough
+    /// sends any shell command unchanged and ignores allowed_commands.
+    #[arg(long, value_parser = ["strict", "passthrough"], default_value = "strict")]
+    pub command_filter: String,
     #[arg(long)]
     pub allow_sftp: bool,
     #[arg(long, value_delimiter = ',')]
@@ -536,6 +542,10 @@ fn add(args: AddArgs, config_path: &Path, kc: &dyn KeychainStore) -> Result<()> 
         user: args.user,
         port: args.port,
         secret: args.secret,
+        command_filter: match args.command_filter.as_str() {
+            "passthrough" => CommandFilter::Passthrough,
+            _ => CommandFilter::Strict,
+        },
         allowed_commands: args.allowed_commands,
         timeout_seconds: args.timeout_seconds,
         known_hosts: args.known_hosts,
@@ -625,7 +635,12 @@ fn list(config_path: &Path) -> Result<()> {
             PresetType::Mysql => "mysql",
             PresetType::Redis => "redis",
         };
-        println!("{:24} {:8} {:?}", p.name, kind, p.approval);
+        let filter = if p.preset_type == PresetType::Ssh {
+            format!(" command_filter={}", p.command_filter.as_str())
+        } else {
+            String::new()
+        };
+        println!("{:24} {:8} {:?}{filter}", p.name, kind, p.approval);
     }
     Ok(())
 }
@@ -988,6 +1003,37 @@ mod tests {
 
     fn presets(raw: &str) -> Vec<Preset> {
         toml::from_str::<Config>(raw).unwrap().preset
+    }
+
+    #[test]
+    fn passthrough_cli_writes_the_ssh_command_filter() {
+        let args = AddCli::try_parse_from([
+            "add",
+            "shell",
+            "--type",
+            "ssh",
+            "--host",
+            "dev.example.com",
+            "--user",
+            "developer",
+            "--secret",
+            "dev_key",
+            "--command-filter",
+            "passthrough",
+        ])
+        .unwrap()
+        .add;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        fs::write(&path, "").unwrap();
+        let kc = InMemoryKeychain::new();
+        kc.set("dev_key", Secret::new("test-key".into())).unwrap();
+        add(args, &path, &kc).unwrap();
+        let cfg: Config = toml::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
+        let value = serde_json::to_value(&cfg.preset[0]).unwrap();
+        assert_eq!(value["command_filter"], "passthrough");
+        assert!(cfg.preset[0].allowed_commands.is_empty());
+        assert_eq!(cfg.preset[0].approval, ApprovalPolicy::Prompt);
     }
 
     const HTTP_OPEN: &str = r#"

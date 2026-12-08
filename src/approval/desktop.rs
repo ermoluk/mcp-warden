@@ -23,18 +23,26 @@ pub struct DesktopApproval;
 /// expanded (threat model R1).
 const MAX_SUMMARY_CHARS: usize = 480;
 
-/// The notification's body, built from sanitised parts.
-fn body(req: &ApprovalRequest) -> String {
+/// The notification's body, built from sanitised parts. Linux notification
+/// daemons may interpret body markup, so encode text at that boundary.
+fn body(req: &ApprovalRequest, markup: bool) -> String {
     let preset = sanitise_for_prompt(&req.preset, 64);
     let action = sanitise_for_prompt(&req.action, 32);
     let summary = sanitise_for_prompt(&req.summary, MAX_SUMMARY_CHARS);
-    format!("{action} → {preset}\n{summary}")
+    let text = format!("{action} → {preset}\n{summary}");
+    if markup {
+        text.replace('&', "&amp;")
+            .replace('<', "&lt;")
+            .replace('>', "&gt;")
+    } else {
+        text
+    }
 }
 
 #[async_trait]
 impl ApprovalTransport for DesktopApproval {
     async fn request(&self, req: ApprovalRequest) -> Result<ApprovalDecision> {
-        let body = body(&req);
+        let body = body(&req, cfg!(target_os = "linux"));
         let timeout_ms: i32 = req
             .timeout
             .as_millis()
@@ -101,8 +109,21 @@ mod tests {
         let budget = DesktopApproval.max_summary_chars();
         let at = "s".repeat(budget);
         let req = ApprovalRequest::new("p".into(), "ssh_exec".into(), at.clone());
-        assert!(body(&req).ends_with(&format!("\n{at}")));
+        assert!(body(&req, cfg!(target_os = "linux")).ends_with(&format!("\n{at}")));
         let req = ApprovalRequest::new("p".into(), "ssh_exec".into(), format!("{at}!"));
-        assert!(!body(&req).contains('!'));
+        assert!(!body(&req, cfg!(target_os = "linux")).contains('!'));
+    }
+
+    #[test]
+    fn passthrough_notification_preserves_literal_markup() {
+        let req = ApprovalRequest::new(
+            "p".into(),
+            "ssh_exec".into(),
+            "printf '<b>&amp;</b>' > out".into(),
+        );
+        assert_eq!(
+            body(&req, true),
+            "ssh_exec → p\nprintf '&lt;b&gt;&amp;amp;&lt;/b&gt;' &gt; out"
+        );
     }
 }

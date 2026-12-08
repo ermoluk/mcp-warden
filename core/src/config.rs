@@ -120,6 +120,28 @@ impl TelegramConfig {
     }
 }
 
+/// How `ssh_exec` checks the command content before authorisation.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CommandFilter {
+    #[default]
+    Strict,
+    Passthrough,
+}
+
+impl CommandFilter {
+    pub fn is_strict(&self) -> bool {
+        *self == Self::Strict
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Strict => "strict",
+            Self::Passthrough => "passthrough",
+        }
+    }
+}
+
 #[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct Preset {
     pub name: String,
@@ -152,6 +174,11 @@ pub struct Preset {
     pub secret: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub allowed_commands: Vec<String>,
+    /// SSH: `passthrough` sends the original command without shell-syntax or
+    /// regex checks. `allowed_commands` is ignored in that mode. Omit the
+    /// default from JSON so existing confirmation fingerprints stay valid.
+    #[serde(default, skip_serializing_if = "CommandFilter::is_strict")]
+    pub command_filter: CommandFilter,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub timeout_seconds: Option<u64>,
     // SSH/SFTP additions (v0.2.0)
@@ -584,6 +611,12 @@ impl Config {
             if p.name.is_empty() {
                 return Err(WardenError::Validation("preset name empty".into()));
             }
+            if p.preset_type != PresetType::Ssh && !p.command_filter.is_strict() {
+                return Err(WardenError::Validation(format!(
+                    "preset '{}': command_filter is for ssh presets",
+                    p.name
+                )));
+            }
             // A preset naming a confirmation stamp (or the key that signs
             // them) could send it upstream or reveal it to the agent.
             if let Some(secret) = p
@@ -787,13 +820,15 @@ impl Config {
                 secret: secret_name.to_string(),
             });
         }
-        for re in &p.allowed_commands {
-            anchored_regex(re).map_err(|e| {
-                WardenError::Validation(format!(
-                    "preset '{}': bad command regex '{re}': {e}",
-                    p.name
-                ))
-            })?;
+        if p.command_filter.is_strict() {
+            for re in &p.allowed_commands {
+                anchored_regex(re).map_err(|e| {
+                    WardenError::Validation(format!(
+                        "preset '{}': bad command regex '{re}': {e}",
+                        p.name
+                    ))
+                })?;
+            }
         }
         crate::commands::validate_preset(p)?;
         if p.allow_sftp {
@@ -1291,6 +1326,55 @@ mod tests {
     }
 
     #[test]
+    fn passthrough_rejects_unknown_command_filter_modes() {
+        let raw = "name = 'shell'\ntype = 'ssh'\ndescription = ''\napproval = 'prompt'\ncommand_filter = 'passhthrough'\n";
+        assert!(toml::from_str::<Preset>(raw).is_err());
+    }
+
+    #[test]
+    fn passthrough_config_does_not_validate_unused_command_patterns() {
+        let cfg: Config = toml::from_str(
+            r#"
+            [[preset]]
+            name = "shell"
+            type = "ssh"
+            description = ""
+            approval = "prompt"
+            host = "dev.example.com"
+            user = "developer"
+            secret = "key"
+            command_filter = "passthrough"
+            allowed_commands = ["[old invalid pattern"]
+        "#,
+        )
+        .unwrap();
+        let kc = InMemoryKeychain::new();
+        kc.set("key", Secret::new("test-key".into())).unwrap();
+        cfg.validate(&kc).unwrap();
+    }
+
+    #[test]
+    fn passthrough_is_only_supported_on_ssh_presets() {
+        let cfg: Config = toml::from_str(
+            r#"
+            [[preset]]
+            name = "http"
+            type = "http"
+            description = ""
+            approval = "prompt"
+            base_url = "https://api.example.com"
+            auth = { type = "bearer", secret = "key" }
+            command_filter = "passthrough"
+        "#,
+        )
+        .unwrap();
+        let kc = InMemoryKeychain::new();
+        kc.set("key", Secret::new("test-key".into())).unwrap();
+        let error = cfg.validate(&kc).unwrap_err();
+        assert!(error.to_string().contains("command_filter"));
+    }
+
+    #[test]
     fn parses_postgres_preset_with_named_queries() {
         let toml_src = include_str!("../../tests/fixtures/postgres_preset.toml");
         let cfg: Config = toml::from_str(toml_src).unwrap();
@@ -1477,6 +1561,7 @@ mod tests {
                 user: None,
                 port: None,
                 secret: None,
+                command_filter: Default::default(),
                 allowed_commands: vec![],
                 timeout_seconds: None,
                 known_hosts: None,

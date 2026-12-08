@@ -101,7 +101,8 @@ approval = "prompt"
 timeout_seconds = 300
 ```
 
-The remote shell runs the command, so `ssh_exec` refuses shell syntax whatever
+The remote shell runs the command, so the default `command_filter = "strict"`
+mode of `ssh_exec` refuses shell syntax whatever
 the patterns say: words are separated by single spaces and may contain only
 letters, digits and `- _ . / : = @ , + %`. Quotes, `$`, backticks, globs and
 redirections never reach the host, so don't write patterns that need them.
@@ -117,6 +118,52 @@ On the server, give the key its own account and a second allow-list — a
 forced command in `authorized_keys` or `ForceCommand` — so a pattern that is
 too broad or a leaked key still can't run anything else. Step by step, with a
 working gate script: [`docs/ssh-hardening.md`](ssh-hardening.md).
+
+## SSH — Shell passthrough
+
+Use passthrough when you want broader SSH execution permissions and enforce
+command restrictions on the server, for example with a restricted shell or a
+forced command. It sends the original command string to the SSH exec channel,
+including quotes, pipes, redirects, substitutions and compound commands.
+Control characters such as newlines are escaped in approval and audit summaries;
+the command sent to the server is unchanged.
+
+```toml
+[[preset]]
+name = "dev-shell"
+type = "ssh"
+description = "Shell access with server-side command restrictions"
+host = "dev.example.com"
+user = "developer"
+secret = "dev_key"
+command_filter = "passthrough"
+approval = "prompt"
+```
+
+Or create the preset through the CLI after storing `dev_key`:
+
+```bash
+mcp-warden preset add dev-shell --type ssh \
+  --host dev.example.com --user developer --secret dev_key \
+  --command-filter passthrough --approval prompt
+```
+
+The agent can pass a command such as `cd /srv/app && docker compose ps | grep app`
+to `ssh_exec`. `allowed_commands` is ignored in passthrough mode; an existing
+list may stay in the config for switching back to `strict`. Omitting
+`command_filter` selects `strict` and preserves existing behaviour.
+
+The existing approval policy applies: use `prompt`, `deny`, or the usual
+confirmed `auto` policy. Passthrough adds no confirmation flag or extra
+approval step. Changing the mode invalidates an existing `auto` confirmation;
+confirm the updated preset and restart the MCP server as for other config
+changes. Audit, lock, expiry, host-key verification, the 1024-byte command
+limit, timeout and output limits continue to apply. `ssh_run` and its typed
+parameters keep their checks in either mode.
+
+In this mode mcp-warden grants the command capabilities of the remote account,
+subject to the server's own restrictions. See [SSH hardening](ssh-hardening.md)
+for dedicated accounts and forced-command gates.
 
 ## SSH — named commands (v0.6.0)
 

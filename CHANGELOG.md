@@ -2,6 +2,12 @@
 
 All notable changes to this project will be documented in this file. The format is loosely based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Added
+
+- **SSH shell passthrough per preset.** Set `command_filter = "passthrough"` or use `preset add … --command-filter passthrough` to send shell commands unchanged, including pipes, quotes and redirects, and ignore `allowed_commands`. This supports broader SSH permissions with command restrictions enforced on the server. The default remains `strict`; existing approval, audit, lock, expiry, host-key verification and resource limits apply in either mode. `ssh_run` retains its typed checks. The mode appears in preset discovery, CLI listings, confirmations and `doctor`; changing it invalidates an existing `auto` confirmation.
+
 ## [0.6.2]
 
 From the audit of 6 December 2026. Its theme: an agent that can run the CLI also chooses how it runs — in a terminal it holds, on a config dir of its own, as a server of its own — and several human decisions could be made by it. See threat model T12 and `docs/security/security-audit-2026-12-06.md`.

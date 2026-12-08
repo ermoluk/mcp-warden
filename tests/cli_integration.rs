@@ -663,6 +663,51 @@ fn preset_test_simulates_an_allowed_http_call() {
 }
 
 #[test]
+fn passthrough_simulator_accepts_shell_commands_and_keeps_approval() {
+    let tmp = tempfile::tempdir().unwrap();
+    seed_simulator_presets(tmp.path());
+    let path = tmp.path().join("config.toml");
+    let raw = fs::read_to_string(&path).unwrap().replace(
+        "description = \"deploy box\"",
+        "description = \"deploy box\"\ncommand_filter = \"passthrough\"",
+    );
+    fs::write(&path, raw).unwrap();
+    cmd()
+        .env("MCP_WARDEN_CONFIG_DIR", tmp.path())
+        .args(["preset", "list"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("command_filter=passthrough"));
+    simulate(tmp.path(), &["deploy", "--command", "echo hello | cat"])
+        .success()
+        .stdout(predicate::str::contains(
+            "ALLOWED — runs without asking (auto)",
+        ));
+    let raw = fs::read_to_string(&path)
+        .unwrap()
+        .replace("approval = \"auto\"", "approval = \"prompt\"");
+    fs::write(&path, raw).unwrap();
+    simulate(tmp.path(), &["deploy", "--command", "echo hello | cat"])
+        .success()
+        .stdout(predicate::str::contains("ALLOWED — would ask for approval"));
+    let raw = fs::read_to_string(&path)
+        .unwrap()
+        .replace("approval = \"prompt\"", "approval = \"deny\"");
+    fs::write(&path, raw).unwrap();
+    simulate(tmp.path(), &["deploy", "--command", "echo hello | cat"])
+        .failure()
+        .stdout(predicate::str::contains("preset policy is deny"));
+    let raw = fs::read_to_string(&path).unwrap().replace(
+        "command_filter = \"passthrough\"",
+        "command_filter = \"strict\"",
+    );
+    fs::write(&path, raw).unwrap();
+    simulate(tmp.path(), &["deploy", "--command", "echo hello | cat"])
+        .failure()
+        .stdout(predicate::str::contains("command refused"));
+}
+
+#[test]
 fn preset_test_simulates_a_named_command() {
     let tmp = tempfile::tempdir().unwrap();
     seed_named_commands(tmp.path());

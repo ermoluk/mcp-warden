@@ -17,7 +17,18 @@ pub fn http(method: &str, base_url: Option<&str>, path: &str) -> String {
 }
 
 pub fn ssh(host: &str, command: &str) -> String {
-    format!("ssh {host} -- {command}")
+    // Prompts strip control characters. Quote commands needing escapes,
+    // including literal quotes and backslashes, so a newline and its
+    // escaped spelling cannot have the same display. Strict commands keep
+    // their existing summaries. SSH always receives the original string.
+    if command
+        .chars()
+        .any(|c| c.is_control() || matches!(c, '"' | '\\'))
+    {
+        format!("ssh {host} -- {command:?}")
+    } else {
+        format!("ssh {host} -- {command}")
+    }
 }
 
 /// `deploy.trash_file: ssh deploy.example.com -- mv /srv/app/uploads/a.png
@@ -61,5 +72,18 @@ pub fn db(kind: &str, host: Option<&str>, query_name: &str, params: usize) -> St
     match host {
         Some(host) => format!("db {kind} {host} → {query_name} ({params} param)"),
         None => format!("db {kind} → {query_name} ({params} param)"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn passthrough_summaries_distinguish_newlines_from_literal_escapes() {
+        let multiline = ssh("host", "echo one\necho two");
+        let literal = ssh("host", "\"echo one\\necho two\"");
+        let shown = |text: &str| mcp_warden_core::approval::sanitise_for_prompt(text, 480);
+        assert_ne!(shown(&multiline), shown(&literal));
     }
 }

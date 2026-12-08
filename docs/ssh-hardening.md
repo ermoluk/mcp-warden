@@ -1,6 +1,7 @@
 # Hardening the SSH side
 
-`mcp-warden` checks every `ssh_exec` command before it connects: the preset's
+By default (`command_filter = "strict"`), `mcp-warden` checks every
+`ssh_exec` command before it connects: the preset's
 anchored `allowed_commands` patterns, a per-word character filter that refuses
 shell syntax whatever the patterns say, and a 1024-byte limit. With named
 commands (`ssh_run`, v0.6.0) the command line is fixed in the preset and the
@@ -17,6 +18,15 @@ The setup has four parts:
 3. a gate script that runs only the commands you list;
 4. a separate account and key for SFTP, if you use `sftp_transfer`.
 
+An SSH preset can opt into `command_filter = "passthrough"` (CLI:
+`preset add … --command-filter passthrough`). Then shell-syntax filtering and
+`allowed_commands` are skipped: the original command reaches the server, whose
+restricted shell or forced-command gate can enforce your policy. This supports
+broader command access without duplicating server-side restrictions in the
+client. Existing approval, audit, lock, expiry, host-key verification and
+resource limits still apply. Named commands (`ssh_run`) keep their typed checks.
+See the [passthrough example](presets-cookbook.md#ssh--shell-passthrough).
+
 ## Why the remote shell is involved at all
 
 SSH has no request for "run this program with these arguments". The exec
@@ -26,7 +36,7 @@ shell as `$SHELL -c "<string>"`. No client can avoid that — not OpenSSH's
 whatever the shell would expand (`$(…)`, backticks, `;`, `|`, globs, `~`,
 zsh's `=cmd`) is executable on the server.
 
-That is why `ssh_exec` refuses shell syntax before it matches the pattern:
+That is why `ssh_exec` in strict mode refuses shell syntax before it matches the pattern:
 each space-separated word may contain only letters, digits and
 `- _ . / : = @ , + %`, and none may start with `=`. The shell then runs exactly
 the words the allow-list matched. A forced command on the server goes one step
@@ -249,7 +259,8 @@ sftp_allowed_paths = ["/files/"]
 approval = "prompt"
 ```
 
-With no `allowed_commands`, `ssh_exec` on this preset refuses everything, and
+With the default strict mode and no `allowed_commands`, `ssh_exec` on this
+preset refuses everything, and
 `internal-sftp` would not run a command anyway.
 
 ## What this does not cover

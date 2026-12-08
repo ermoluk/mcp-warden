@@ -351,7 +351,22 @@ fn describe(p: &Preset) -> String {
             })
         })
         .unwrap_or_default();
-    let allows = if !p.allowed_paths.is_empty() || !p.allowed_methods.is_empty() {
+    // Each named command with its own policy, if it has one: a command
+    // marked auto runs without a prompt once this preset is confirmed,
+    // including when ssh_exec uses passthrough.
+    let named = p.commands.iter().map(|c| match c.approval {
+        Some(ApprovalPolicy::Auto) => format!("{} (auto)", c.template),
+        Some(ApprovalPolicy::Deny) => format!("{} (deny)", c.template),
+        _ => c.template.clone(),
+    });
+    let allows = if p.preset_type == mcp_warden_core::config::PresetType::Ssh
+        && !p.command_filter.is_strict()
+    {
+        std::iter::once("any shell command (passthrough; no command filtering)".to_string())
+            .chain(named)
+            .collect::<Vec<_>>()
+            .join(", ")
+    } else if !p.allowed_paths.is_empty() || !p.allowed_methods.is_empty() {
         format!(
             "{} {}",
             p.allowed_methods.join("/"),
@@ -362,13 +377,6 @@ fn describe(p: &Preset) -> String {
             }
         )
     } else if !p.allowed_commands.is_empty() || !p.commands.is_empty() {
-        // Each named command with its own policy, if it has one: a command
-        // marked auto runs without a prompt once this is confirmed.
-        let named = p.commands.iter().map(|c| match c.approval {
-            Some(ApprovalPolicy::Auto) => format!("{} (auto)", c.template),
-            Some(ApprovalPolicy::Deny) => format!("{} (deny)", c.template),
-            _ => c.template.clone(),
-        });
         p.allowed_commands
             .iter()
             .cloned()
@@ -528,6 +536,41 @@ mod tests {
         );
         assert!(text.contains("mv {path} /srv/app/.trash/"), "{text}");
         assert!(text.contains("warden-deploy@deploy.example.com"), "{text}");
+    }
+
+    #[test]
+    fn passthrough_confirmation_describes_unrestricted_shell_commands() {
+        let cfg: Config =
+            toml::from_str(include_str!("../../tests/fixtures/ssh_preset.toml")).unwrap();
+        let mut value = serde_json::to_value(&cfg.preset[0]).unwrap();
+        value["command_filter"] = "passthrough".into();
+        let preset: Preset = serde_json::from_value(value).unwrap();
+        let text = describe(&preset);
+        assert!(text.contains("passthrough"), "{text}");
+        assert!(text.contains("any shell command"), "{text}");
+        assert!(
+            !text.contains("docker compose"),
+            "unused allow-list shown: {text}"
+        );
+    }
+
+    #[test]
+    fn passthrough_confirmation_keeps_named_command_auto_policy() {
+        let cfg: Config =
+            toml::from_str(include_str!("../../tests/fixtures/named_commands.toml")).unwrap();
+        let mut preset = cfg.preset[0].clone();
+        preset.approval = ApprovalPolicy::Prompt;
+        preset.commands[0].approval = Some(ApprovalPolicy::Auto);
+        let mut value = serde_json::to_value(preset).unwrap();
+        value["command_filter"] = "passthrough".into();
+        let preset: Preset = serde_json::from_value(value).unwrap();
+        let text = describe(&preset);
+        assert!(text.contains("any shell command"), "{text}");
+        assert!(
+            text.contains("journalctl -u app -n {lines} --no-pager (auto)"),
+            "{text}"
+        );
+        assert!(text.contains("mv {path} /srv/app/.trash/"), "{text}");
     }
 
     #[tokio::test]

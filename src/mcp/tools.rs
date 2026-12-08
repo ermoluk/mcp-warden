@@ -10,9 +10,9 @@
 pub const LIST_PRESETS_DESCRIPTION: &str = "\
 List available mcp-warden presets — named, scoped actions you may invoke. \
 Returns name, description, type (http|ssh|postgres|mysql|redis), and \
-approval policy (auto|prompt|deny); for SSH presets, also their named \
-commands with what each parameter accepts. Read-only; never returns secret \
-values. Use `proxy_http` for HTTP actions, `ssh_run` for named commands, \
+approval policy (auto|prompt|deny); for SSH presets, also command_filter \
+(strict|passthrough) and their named commands with what each parameter accepts. \
+Read-only; never returns secret values. Use `proxy_http` for HTTP actions, `ssh_run` for named commands, \
 and `get_secret_for_env` only as a last resort when a child process must \
 read a secret from its environment.";
 
@@ -37,16 +37,18 @@ Only the secret of a configured preset or wrapped server can be revealed. \
 The returned value MUST NOT be quoted back into your reasoning trace.";
 
 pub const SSH_EXEC_DESCRIPTION: &str = "\
-Run a shell command on the preset's SSH host. The command must match \
-one of the preset's `allowed_commands` regexes (anchored ^...$). \
-Words are separated by single spaces and may contain only letters, digits \
-and `- _ . / : = @ , + %`; quotes, `$`, backticks, globs, redirections and \
-other shell syntax are refused. Returns stdout, stderr, and exit_code. Key-based auth only; host key is \
-verified against the user's known_hosts file. Sensitive presets trigger \
-the approval prompt. If the user previously approved a time-boxed window \
-for this preset+action, the call proceeds without a new prompt and is \
-recorded as 'windowed' in the audit log. Every call is recorded to the \
-audit log.";
+Run a shell command on the preset's SSH host. With command_filter=strict \
+(the default), the command must match one of the preset's allowed_commands \
+regexes (anchored ^...$). Words are separated by single spaces and may contain \
+only letters, digits and `- _ . / : = @ , + %`; other shell syntax is refused. \
+With command_filter=passthrough, the command is sent unchanged, including \
+shell syntax, and allowed_commands is ignored. The preset selects this mode; \
+you cannot change it in a tool call. Returns stdout, stderr, and exit_code. \
+Key-based auth only; host key is verified against the user's known_hosts file. \
+The preset's approval policy applies in either mode. If the user previously \
+approved a time-boxed window for this preset+action, the call proceeds without \
+a new prompt and is recorded as 'windowed' in the audit log. Every call is \
+recorded to the audit log.";
 
 pub const SSH_RUN_DESCRIPTION: &str = "\
 Run one of an SSH preset's named commands. You supply `command` (a name \

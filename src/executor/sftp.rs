@@ -457,6 +457,7 @@ pub(crate) mod tests {
             user: Some("u".into()),
             port: Some(22),
             secret: Some("k".into()),
+            command_filter: Default::default(),
             allowed_commands: vec![],
             allow_sftp: true,
             sftp_allowed_paths: vec!["/srv/app/".into(), "/var/log/".into()],
